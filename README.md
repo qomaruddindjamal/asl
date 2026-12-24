@@ -2,9 +2,21 @@
 
 **ASL Kernel v1.0.3** adalah kernel sistem operasi bare-metal `#![no_std]` berbahasa Rust untuk arsitektur `x86_64-unknown-none` dengan bootloader Limine.
 
-## Rilis Resmi: v1.0.3
+## Rilis Resmi: Released — ASL Kernel v1.0.3
 - **GitHub Release:** [ASL Kernel v1.0.3](https://github.com/qomaruddindjamal/asl/releases/tag/v1.0.3)
 - **Tag:** `v1.0.3` (`d8d34dcd80595469c28cf52a6a01630f6636f38e`)
+
+## Perbandingan Versi (v1.0.0 – v1.0.3)
+
+| Fitur / Kemampuan | v1.0.0 | v1.0.1 | v1.0.2 | v1.0.3 |
+|---|---|---|---|---|
+| Status Rilis | Released | Released | Released | **Released — ASL Kernel v1.0.3** |
+| Fondasi Kernel (`no_std`, Limine) | Ya | Ya | Ya | Ya |
+| ELF64 & Ring 3 (CPL 3, 4 Syscalls) | Tidak | Tidak | Stub / Parsial | **QEMU Verified** |
+| NVMe (Admin/IO SQ/CQ, 4 KiB R/W/Flush) | Tidak | Tidak | Tidak | **QEMU Verified** |
+| VirtIO-blk (Modern PCI, 4 KiB R/W/Flush) | Tidak | Tidak | Stub | **QEMU Verified** |
+| VirtIO-net (MAC, TX, Inbound L2 RX) | Tidak | Tidak | Stub | **QEMU Verified (L2 Terisolasi)** |
+| Physical Hardware Tested | 0 devices | 0 devices | 0 devices | **0 devices** |
 
 | Dimensi Verifikasi | Status |
 |---|---|

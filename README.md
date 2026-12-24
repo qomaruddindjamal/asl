@@ -1,71 +1,62 @@
-# ASL Kernel
+# ASL Kernel v1.0.3
 
-**ASL Core Kernel** adalah mikrokernel *bare-metal* (eksekusi langsung di atas perangkat keras tanpa sistem operasi host) berbasis Rust `#![no_std]` yang dirancang dengan pendekatan modular **Integrated Modular Avionics (IMA)** dan terinspirasi oleh standar keandalan **DO-178C DAL-A** serta **ARINC 653**.
+**ASL Kernel v1.0.3** adalah kernel sistem operasi bare-metal `#![no_std]` berbahasa Rust untuk arsitektur `x86_64-unknown-none` dengan bootloader Limine.
 
----
+## Rilis Resmi: Released — ASL Kernel v1.0.3
+- **GitHub Release:** [ASL Kernel v1.0.3](https://github.com/qomaruddindjamal/asl/releases/tag/v1.0.3)
+- **Tag:** `v1.0.3` (`d8d34dcd80595469c28cf52a6a01630f6636f38e`)
 
-## 1. Ringkasan Proyek & Visi
-- **Identitas:** ASL Kernel (`https://github.com/qomaruddindjamal/asl.git`)
-- **Visi:** Membangun inti sistem operasi modular yang deterministik, aman secara memori, dan terisolasi antar-partisi untuk beban kerja kritis.
-- **Status Saat Ini:**
-  - Rilis bertanda (*tagged*): `v1.0.0` (13 Oktober 2026), `v1.0.1` (17 Oktober 2026), `v1.0.2` (24 Oktober 2026).
-  - Pengembangan aktif: **V1.0.3 (Dalam Pengembangan / Belum Siap Rilis)** pada branch `feature/v1.0.2-r1`.
+## Perbandingan Versi (v1.0.0 – v1.0.3)
 
-## 2. Arsitektur Kernel & Daftar Crate
-Workspace Rust (`asl-kernel/Cargo.toml`) terdiri atas **31 crate**, dengan subsistem inti yang aktif pada target `x86_64-unknown-none`:
-- `asl-kernel-core`: Inti mikrokernel modular (`serial`, `arch_x86`, `console`, `fault`, `shell_host`, `gate3d_suite`, `m33_suite`, `elf64`, `syscall_abi`, `tests`).
-- `asl-kernel-bin`: Biner peluncur *bare-metal* (`test = false`) berbasis Limine.
-- `asl-bootloader`: Struktur *handover* bootloader agnostik (`AslBootHandover`).
-- `asl-hal`: Abstraksi perangkat keras (`x86_fault`, `apic`, `vtd`, `dma_space`, `user_mode`).
-- `asl-memory`: *BuddyAllocator*, *SlabCache*, dan pemetaan *PageTable* (`x86_64`).
-- `asl-sched`: Penjadwal deterministik `MajorFrameSchedule` dan fondasi *preemptive* `TaskControlBlock`.
-- `asl-storage`: `BlockDevice`, `RamDisk`, `raid` (RAID0/1), `partition` (MBR/GPT baca), `vfs`, `fat32`, `ext4`, serta driver `ata`, `ahci`, `nvme`, `virtio_blk`.
-- `asl-cockpit-shell`: Antarmuka baris perintah interaktif (13 perintah kanonik, 10 alias).
-- `asl-driver-pci`, `asl-driver-ps2-keyboard`, `asl-afdx-ipc`, `asl-security-vault`, `asl-pmd` (`virtio_net`), `asl-do178c-cert`, `asl-fleet-regression`.
-- Crate alokasi V1.0.4–V1.0.9 (`asl-mpu`, `asl-nano`, `asl-tcam`, `asl-olt-carrier`, `asl-gpu-uvm`, `asl-undi-npu`, `asl-legacy-sandbox`, `asl-automotive-asil`, `asl-power10-loongson`, `asl-s390x-mainframe`, dll.) dipertahankan di workspace sesuai jadwal rilisnya.
-
-## 3. Status Fitur & Verifikasi
-- **Tersedia & Teruji Unit (`VERIFIED-ON-HOST`):**
-  - Boot *cold-boot* Limine `x86_64` + `FbConsole` (`1024x768x32-bpp`) + telemetri `CPUID`/`CMOS`.
-  - *Cockpit Shell* & *RAM disk* `256 KiB` + VFS/RAID0/RAID1/FAT32/ext4 di memori.
-  - Modularisasi `asl-kernel-core` (`lib.rs` 86 baris), validator `elf64.rs` (5 *unit test*), `syscall_abi.rs` (4 *unit test*), `nvme.rs` (3 *unit test*), `virtio_blk.rs` (2 *unit test*), dan `virtio_net.rs` (1 *unit test*).
-  - Total *unit test* lokal: **289 lulus, 0 gagal** (`cargo test --workspace --lib`).
-- **Dalam Pengembangan / Belum Terverifikasi Runtime (`PARTIAL` / `NOT VERIFIED`):**
-  - Eksekusi live QEMU **Ring 3 (`iretq`)** & **4 syscall** (`Q1`: **PARTIAL** — *cold-boot* PASS, Ring 3 **NOT VERIFIED**).
-  - Eksekusi live QEMU **NVMe** (`Q2`: **PARTIAL** — penemuan PCI Bus 0 PASS, inisialisasi kontroler/R-W/Flush **NOT VERIFIED**).
-  - Uji live QEMU **VirtIO-blk (`Q3`)** dan **VirtIO-net (`Q4`)** belum diotorisasi (`NOT AUTHORIZED`).
-  - Pengujian perangkat keras fisik: **`VERIFIED-ON-HARDWARE = 0`**.
-
-## 4. Sistem Boot, Build & Pengujian
-- **Target Utama:** `x86_64-unknown-none` (BIOS/UEFI via Limine, teruji di QEMU `10.2.50` dan VirtualBox).
-- **Perintah Build & Uji Lokal:**
-  ```powershell
-  cd C:\asl\asl-kernel
-  cargo test --workspace --lib
-  cargo build --package asl-kernel-bin --target x86_64-unknown-none --release
-  ```
-
-## 5. Struktur Direktori Utama
-- `asl-kernel/` — Workspace Rust (31 crate).
-- `docs/` — Pusat dokumentasi resmi (`MASTER/`, `V1.0.0/`–`V2.0/`, `COMPARISON/`, `V1.0.3/EVIDENCE/`).
-- `scripts/`, `tools/`, `.github/workflows/` — Skrip build, utilitas audit, dan CI minimal.
-
-## 6. Perbandingan Versi (v1.0.0 – v1.0.3)
-
-| Aspek | V1.0.0 | V1.0.1 | V1.0.2 | V1.0.3 (Pengembangan) |
+| Fitur / Kemampuan | v1.0.0 | v1.0.1 | v1.0.2 | v1.0.3 |
 |---|---|---|---|---|
-| **Fokus Pengembangan** | Fondasi kernel *bare-metal* | Telemetri nyata & *Framebuffer* | *Cockpit Shell* & *RAM disk* | Modularisasi, Ring 3 ELF64, NVMe/VirtIO |
-| **Arsitektur** | `x86_64`, 17 crate | `x86_64`, 17 crate | `x86_64`, 31 crate | `x86_64`, 31 crate (`lib.rs` 86 baris) |
-| **Fitur Utama** | Limine Rev 2, ARINC 653, `HLT` | `FbConsole`, `CPUID`/`CMOS` | 13 perintah shell, `256 KiB` RAM disk | `elf64`, `syscall_abi`, `nvme`, `virtio_blk/net` |
-| **Unit Test** | 31 *unit test* | 45 *unit test* | 262 lulus (catatan hosted CI) | 289 lulus (`cargo test --workspace --lib`) |
-| **QEMU/VM Verification** | VirtualBox (`PASS`) | VirtualBox 64/4 MB (`PASS`) | VM/QEMU (`PASS`) | Cold-boot `PASS`; Ring 3 & NVMe `PARTIAL` |
-| **Hardware Fisik** | `NOT TESTED` | `NOT TESTED` | `VERIFIED-ON-HARDWARE = 0` | `VERIFIED-ON-HARDWARE = 0` |
-| **Status Versi** | Rilis (`v1.0.0`) | Rilis (`v1.0.1`) | Rilis (`v1.0.2`) | **Dalam Pengembangan (NO-GO)** |
+| Status Rilis | Released | Released | Released | **Released — ASL Kernel v1.0.3** |
+| Fondasi Kernel (`no_std`, Limine) | Ya | Ya | Ya | Ya |
+| ELF64 & Ring 3 (CPL 3, 4 Syscalls) | Tidak | Tidak | Stub / Parsial | **QEMU Verified** |
+| NVMe (Admin/IO SQ/CQ, 4 KiB R/W/Flush) | Tidak | Tidak | Tidak | **QEMU Verified** |
+| VirtIO-blk (Modern PCI, 4 KiB R/W/Flush) | Tidak | Tidak | Stub | **QEMU Verified** |
+| VirtIO-net (MAC, TX, Inbound L2 RX) | Tidak | Tidak | Stub | **QEMU Verified (L2 Terisolasi)** |
+| Physical Hardware Tested | 0 devices | 0 devices | 0 devices | **0 devices** |
 
-*(Progresi roadmap selanjutnya: `V1.0.4 → V1.0.5 → V1.0.6 → V1.0.7 → V1.0.8 → V1.0.9 → V2.0`.)*
+| Dimensi Verifikasi | Status |
+|---|---|
+| Focused Unit Tests (`asl-storage` + `asl-pmd`) | **110 passed, 0 failed** (100 `asl-storage` + 10 `asl-pmd`) |
+| Workspace Library Tests (`cargo test --workspace --lib`) | **PASS** (exit code 0) |
+| Bare-Metal Release Build (`--features test-gate3d`) | **PASS** (0 warnings, 0 errors) |
+| Q1 Runtime (ELF64 & Ring 3) | **QEMU Verified** (`M6: Kernel Cold Boot Complete`) |
+| Q2 Runtime (NVMe) | **QEMU Verified** (`[Q2-NVME] DATA_INTEGRITY_PASS`) |
+| Q3 Runtime (VirtIO-blk & VirtIO-net) | **QEMU Verified** (`[Q3-VIRTIO-BLK] DATA_INTEGRITY_PASS`, `[Q3-VIRTIO-NET-061R] INBOUND_RX_PASS`) |
+| **Physical Hardware Tested** | **0 devices** |
 
-## 7. Dokumentasi & Referensi
-- Indeks lengkap: [`docs/MASTER/DOCUMENTATION_INDEX.md`](docs/MASTER/DOCUMENTATION_INDEX.md)
-- Sejarah rilis Bahasa Indonesia: [`docs/MASTER/RIWAYAT_PERKEMBANGAN_RILIS.md`](docs/MASTER/RIWAYAT_PERKEMBANGAN_RILIS.md)
-- Roadmap & Status Rilis: [`docs/MASTER/ASL_MASTER_ROADMAP.md`](docs/MASTER/ASL_MASTER_ROADMAP.md), [`docs/MASTER/RELEASE_STATUS_MATRIX.md`](docs/MASTER/RELEASE_STATUS_MATRIX.md)
-- Keamanan & Lisensi: [`SECURITY.md`](SECURITY.md), [`LICENSE`](LICENSE)
+## Kemampuan Terverifikasi (V1.0.3)
+
+### Fondasi Kernel
+- Arsitektur `#![no_std]` (`x86_64-unknown-none`), integrasi Limine, HHDM (`0xFFFF_8000_0000_0000`), dan `BuddyAllocator`.
+
+### Q1 — ELF64 & Ring 3 (`asl-kernel-core/src/m33_suite.rs`, `elf64.rs`)
+- Pemuatan ELF64 statis, pemetaan halaman kode & stack pengguna ter-align 4 KiB, transisi CPL 0 → CPL 3 via `iretq`, serta syscall `SYS_YIELD`, `SYS_EXIT`, `SYS_WRITE`, dan `SYS_GETPID`.
+
+### Q2 — NVMe (`asl-storage/src/nvme.rs`, `gate3d_suite.rs`)
+- Penemuan PCI/BAR0, inisialisasi controller (`CAP`, `CC`, `CSTS.RDY`), Admin SQ/CQ (`AQA`, `ASQ`, `ACQ`), `Identify Controller`, `Active Namespace List`, `Identify Namespace`, pembuatan I/O CQ/SQ, serta validasi 4 KiB Write, Flush, Read, dan Read-After-Write byte-per-byte.
+
+### Q3 — VirtIO (`asl-storage/src/virtio.rs`, `virtio_blk.rs`, `asl-pmd/src/virtio_net.rs`, `gate3d_suite.rs`)
+- Transport Modern VirtIO PCI (capability list `0x34` → `0x09`: Common, Notify, ISR, Device Config) & Split Virtqueue (`VirtqDesc`, `VirtqAvail`, `VirtqUsed`).
+- **VirtIO-blk:** `DRIVER_OK`, kapasitas (`32768 × 512 B = 16 MiB`), 4 KiB Write, Flush, Read, dan Read-After-Write.
+- **VirtIO-net:** Penemuan MAC, link status, antrean RX (Queue 0) & TX (Queue 1), transmisi frame L2 (`0x88B5`), dan penerimaan frame inbound dari peer L2 terisolasi (`-netdev socket`).
+
+## Instruksi Build & Pengujian
+
+```powershell
+cargo test -p asl-storage --lib
+cargo test -p asl-pmd --lib
+cargo test --workspace --lib
+cargo build --package asl-kernel-bin --target x86_64-unknown-none --release --features test-gate3d
+```
+
+> **Catatan `test-gate3d`:** Fitur `test-gate3d` mengaktifkan suite validasi runtime Q1/Q2/Q3 saat boot di QEMU. Keberhasilan build dan pengujian QEMU tidak membuktikan kompatibilitas perangkat keras fisik secara universal (`PHYSICAL HARDWARE TESTED: 0 devices`).
+
+## Dokumentasi V1.0.3
+- [Changelog V1.0.2 vs V1.0.3](docs/V1.0.3/ASL_v1.0.2_vs_v1.0.3_CHANGELOG.md)
+- [Referensi Teknis & Batasan V1.0.3](docs/V1.0.3/ASL_V1.0.3_TECHNICAL_REFERENCE.md)
+- [Draft Release Notes GitHub V1.0.3](docs/V1.0.3/ASL_V1.0.3_GITHUB_RELEASE_NOTES.md)
+- [Indeks Dokumentasi V1.0.3](docs/V1.0.3/ASL_V1.0.3_DOCUMENTATION_INDEX.md)

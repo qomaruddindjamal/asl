@@ -13,6 +13,9 @@
 #![no_std]
 
 pub mod ahci;
+pub mod nvme;
+pub mod virtio;
+pub mod virtio_blk;
 pub mod ata;
 pub mod block;
 pub mod ext4;

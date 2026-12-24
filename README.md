@@ -1,8 +1,10 @@
-# ASL Core Kernel (V1.0.3)
+# ASL Kernel v1.0.3
 
-**ASL Core Kernel** adalah kernel sistem operasi bare-metal `#![no_std]` berbahasa Rust untuk arsitektur `x86_64-unknown-none` dengan bootloader Limine.
+**ASL Kernel v1.0.3** adalah kernel sistem operasi bare-metal `#![no_std]` berbahasa Rust untuk arsitektur `x86_64-unknown-none` dengan bootloader Limine.
 
-## Status Rilis Saat Ini: V1.0.3 (Siap Rilis — Belum Dipublikasikan)
+## Rilis Resmi: v1.0.3
+- **GitHub Release:** [ASL Kernel v1.0.3](https://github.com/qomaruddindjamal/asl/releases/tag/v1.0.3)
+- **Tag:** `v1.0.3` (`d8d34dcd80595469c28cf52a6a01630f6636f38e`)
 
 | Dimensi Verifikasi | Status |
 |---|---|

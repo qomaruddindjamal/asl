@@ -2198,7 +2198,7 @@ mod tests {
         assert!(SHELL_PROMPT.ends_with(SHELL_PROMPT_SUFFIX));
         assert!(!SHELL_PROMPT.contains('\\'));
         // Identitas rilis dibaca dari satu konstanta oleh seluruh situs tampil.
-        assert_eq!(KERNEL_VERSION, "v1.0.2");
+        assert_eq!(KERNEL_VERSION, concat!("v", env!("CARGO_PKG_VERSION")));
         assert!(KERNEL_VERSION.starts_with('v'));
     }
 

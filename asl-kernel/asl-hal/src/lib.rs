@@ -101,3 +101,55 @@ impl ArchitectureRuntime {
         }
     }
 }
+
+
+// ============================================================================
+// v1.0.5 Priority 2: Safe Thermal MSR Probe (CPUID Leaf 0x06 + MSR 0x19C)
+// ============================================================================
+
+#[cfg(target_arch = "x86_64")]
+pub fn has_digital_thermal_sensor() -> bool {
+    let eax: u32;
+    unsafe {
+        core::arch::asm!(
+            "push rbx",
+            "mov eax, 6",
+            "cpuid",
+            "pop rbx",
+            out("eax") eax,
+            out("ecx") _,
+            out("edx") _,
+            options(nomem, preserves_flags)
+        );
+    }
+    (eax & 1) != 0
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub fn has_digital_thermal_sensor() -> bool {
+    false
+}
+
+#[cfg(target_arch = "x86_64")]
+pub fn read_ia32_therm_status() -> Option<u64> {
+    if !has_digital_thermal_sensor() {
+        return None;
+    }
+    let lo: u32;
+    let hi: u32;
+    unsafe {
+        core::arch::asm!(
+            "rdmsr",
+            in("ecx") 0x19Cu32,
+            out("eax") lo,
+            out("edx") hi,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    Some(((hi as u64) << 32) | (lo as u64))
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub fn read_ia32_therm_status() -> Option<u64> {
+    None
+}

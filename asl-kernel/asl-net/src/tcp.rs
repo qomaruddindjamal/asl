@@ -272,3 +272,60 @@ impl<'a> TcpHeader<'a> {
         Ok(total)
     }
 }
+
+
+// ============================================================================
+// v1.0.5 Priority 2: Integer-Only RFC 6298 SRTT / RTTVAR / RTO Estimator
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RttEstimator {
+    pub srtt_ticks: u64,
+    pub rttvar_ticks: u64,
+    pub rto_ticks: u64,
+    pub initialized: bool,
+}
+
+impl RttEstimator {
+    pub const fn new(initial_rto_ticks: u64) -> Self {
+        Self {
+            srtt_ticks: 0,
+            rttvar_ticks: 0,
+            rto_ticks: initial_rto_ticks,
+            initialized: false,
+        }
+    }
+
+    pub fn update(&mut self, rtt_sample_ticks: u64) {
+        if !self.initialized {
+            self.srtt_ticks = rtt_sample_ticks;
+            self.rttvar_ticks = rtt_sample_ticks / 2;
+            self.initialized = true;
+        } else {
+            let diff = self.srtt_ticks.abs_diff(rtt_sample_ticks);
+            self.rttvar_ticks = (3 * self.rttvar_ticks + diff) / 4;
+            self.srtt_ticks = (7 * self.srtt_ticks + rtt_sample_ticks) / 8;
+        }
+        let k_rttvar = (4 * self.rttvar_ticks).max(1);
+        self.rto_ticks = self.srtt_ticks + k_rttvar;
+    }
+}
+
+#[cfg(test)]
+mod rtt_tests {
+    use super::*;
+
+    #[test]
+    fn test_integer_rtt_estimator_rfc6298() {
+        let mut rtt = RttEstimator::new(100);
+        rtt.update(40);
+        assert!(rtt.initialized);
+        assert_eq!(rtt.srtt_ticks, 40);
+        assert_eq!(rtt.rttvar_ticks, 20);
+        assert_eq!(rtt.rto_ticks, 120);
+        rtt.update(48);
+        assert_eq!(rtt.srtt_ticks, 41);
+        assert_eq!(rtt.rttvar_ticks, 17);
+        assert_eq!(rtt.rto_ticks, 109);
+    }
+}

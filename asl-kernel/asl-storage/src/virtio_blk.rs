@@ -159,3 +159,83 @@ mod tests {
         assert!(dev.read_sectors(8, 1, &mut buf).is_err());
     }
 }
+
+
+// ============================================================================
+// v1.0.5 Priority 2: Zero-Allocation I/O Request Batching / Deadline Queue
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IoBatchEntry {
+    pub sector: u64,
+    pub count: u32,
+    pub deadline_tick: u64,
+}
+
+impl IoBatchEntry {
+    pub const fn empty() -> Self {
+        Self { sector: 0, count: 0, deadline_tick: 0 }
+    }
+}
+
+pub struct IoBatchQueue<const N: usize> {
+    entries: [IoBatchEntry; N],
+    len: usize,
+}
+
+impl<const N: usize> IoBatchQueue<N> {
+    pub const fn new() -> Self {
+        Self {
+            entries: [IoBatchEntry::empty(); N],
+            len: 0,
+        }
+    }
+
+    pub fn push_req(&mut self, sector: u64, count: u32, deadline_tick: u64) -> bool {
+        if self.len >= N {
+            return false;
+        }
+        self.entries[self.len] = IoBatchEntry { sector, count, deadline_tick };
+        self.len += 1;
+        true
+    }
+
+    pub fn should_kick(&self, now_tick: u64) -> bool {
+        if self.len == 0 {
+            return false;
+        }
+        if self.len >= N {
+            return true;
+        }
+        now_tick >= self.entries[0].deadline_tick
+    }
+
+    pub fn drain_count(&mut self) -> usize {
+        let n = self.len;
+        self.len = 0;
+        n
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+
+    #[test]
+    fn test_io_batch_queue_full_and_deadline() {
+        let mut q: IoBatchQueue<2> = IoBatchQueue::new();
+        assert!(!q.should_kick(10));
+        assert!(q.push_req(100, 1, 50));
+        assert!(!q.should_kick(49));
+        assert!(q.should_kick(50));
+        assert!(q.push_req(101, 1, 60));
+        assert!(q.should_kick(0));
+        assert!(!q.push_req(102, 1, 70));
+        assert_eq!(q.drain_count(), 2);
+        assert_eq!(q.len(), 0);
+    }
+}

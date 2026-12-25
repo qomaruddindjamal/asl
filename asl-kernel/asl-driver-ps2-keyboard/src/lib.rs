@@ -334,3 +334,69 @@ mod tests {
         assert_eq!(buf.len(), 60);
     }
 }
+
+
+// ============================================================================
+// v1.0.5 Priority 2: Lock-Free SPSC Scancode Queue for Top-Half IRQ
+// ============================================================================
+
+use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+
+pub struct LockFreeScancodeQueue<const N: usize> {
+    buf: [AtomicU8; N],
+    head: AtomicUsize,
+    tail: AtomicUsize,
+}
+
+impl<const N: usize> LockFreeScancodeQueue<N> {
+    pub const fn new() -> Self {
+        const ZERO: AtomicU8 = AtomicU8::new(0);
+        Self {
+            buf: [ZERO; N],
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn push_irq(&self, scancode: u8) -> bool {
+        let head = self.head.load(Ordering::Relaxed);
+        let next = (head + 1) % N;
+        if next == self.tail.load(Ordering::Acquire) {
+            return false;
+        }
+        self.buf[head].store(scancode, Ordering::Relaxed);
+        self.head.store(next, Ordering::Release);
+        true
+    }
+
+    pub fn pop(&self) -> Option<u8> {
+        let tail = self.tail.load(Ordering::Relaxed);
+        if tail == self.head.load(Ordering::Acquire) {
+            return None;
+        }
+        let val = self.buf[tail].load(Ordering::Relaxed);
+        self.tail.store((tail + 1) % N, Ordering::Release);
+        Some(val)
+    }
+}
+
+#[cfg(test)]
+mod lockfree_irq_tests {
+    use super::*;
+
+    #[test]
+    fn test_lockfree_scancode_queue_wrap_around() {
+        let q: LockFreeScancodeQueue<4> = LockFreeScancodeQueue::new();
+        assert_eq!(q.pop(), None);
+        assert!(q.push_irq(0x1E));
+        assert!(q.push_irq(0x30));
+        assert!(q.push_irq(0x2E));
+        assert!(!q.push_irq(0x20));
+        assert_eq!(q.pop(), Some(0x1E));
+        assert!(q.push_irq(0x20));
+        assert_eq!(q.pop(), Some(0x30));
+        assert_eq!(q.pop(), Some(0x2E));
+        assert_eq!(q.pop(), Some(0x20));
+        assert_eq!(q.pop(), None);
+    }
+}

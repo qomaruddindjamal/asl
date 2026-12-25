@@ -582,7 +582,7 @@ pub extern "C" fn asl_launcher_main() -> ! {
         let fb_size = unsafe { ASL_HANDOVER_STORAGE.framebuffer.size_bytes };
         if asl_kernel_core::gop_diag::validate_fb_cr3_mapping(hhdm, fb_base, fb_size) {
             SERIAL.write_str("[ASL-GOP-CR3] FULL RANGE PAGE TABLE VERIFIED\n");
-            unsafe { asl_kernel_core::gop_diag::early_gop_checkpoint(hhdm, &ASL_HANDOVER_STORAGE.framebuffer, 6); }
+            unsafe { asl_kernel_core::gop_diag::early_gop_checkpoint(hhdm, &*(&raw const ASL_HANDOVER_STORAGE.framebuffer), 6); }
         } else {
             SERIAL.write_str("[ASL-GOP-CR3] PAGE TABLE VALIDATION FAILED (GOP DISABLED)\n");
         }

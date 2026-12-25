@@ -1,6 +1,6 @@
-# ASL Kernel v1.0.3
+# ASL Kernel v1.0.5
 
-**ASL Kernel v1.0.3** adalah kernel sistem operasi bare-metal `#![no_std]` berbahasa Rust untuk arsitektur `x86_64-unknown-none` dengan bootloader Limine.
+**ASL Kernel** adalah kernel sistem operasi bare-metal `#![no_std]` berbahasa Rust untuk arsitektur `x86_64-unknown-none` dengan bootloader Limine.
 
 ## Rilis Resmi: Released — ASL Kernel v1.0.3
 - **GitHub Release:** [ASL Kernel v1.0.3](https://github.com/qomaruddindjamal/asl/releases/tag/v1.0.3)

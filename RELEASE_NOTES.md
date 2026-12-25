@@ -1,11 +1,6 @@
-# ASL Kernel — Release Notes
+# ASL Kernel Release Notes
 
-## ASL Core Kernel v1.0.5 (Latest)
-- **GitHub Release:** https://github.com/qomaruddindjamal/asl/releases/tag/v1.0.5
-- **Priority 1:** MEM-01 (`asl-kernel-bin`, `asl-kernel-core`), PRIV-01 (runtime `IST1` bounds in `asl-hal`), `KERNEL_VERSION` synced via `CARGO_PKG_VERSION` (`v1.0.5`), `SCHED_READY_HINT` + `idle_wait()` (`sti; hlt`), `BuddyAllocator` observability.
-- **Priority 2:** `IoBatchQueue` (`asl-storage`), `LockFreeScancodeQueue` (`asl-driver-ps2-keyboard`), integer RFC 6298 `RttEstimator` (`asl-net`), safe `IA32_THERM_STATUS` MSR probe (`asl-hal`).
-
-## ASL Kernel v1.0.4
+## v1.0.4 — Latest Official Release
 - **GitHub Release:** https://github.com/qomaruddindjamal/asl/releases/tag/v1.0.4
 - **Dokumentasi:** `docs/V1.0.4/README.md`
 - **Status:** Phases 01–06 COMPLETE (QEMU/unit); Phase 07 PARTIAL (bare-metal WAIVED FOR v1.0.4 ONLY / NOT TESTED, PRIV-01 PARTIAL, COM1 PAUSED / NOT READY); Phase 08 Security & Regression PASS (189/189).

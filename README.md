@@ -1,4 +1,4 @@
-# ASL Kernel v1.0.5
+# ASL Kernel v1.0.4
 
 **ASL Kernel** adalah kernel sistem operasi bare-metal `#![no_std]` berbahasa Rust untuk arsitektur `x86_64-unknown-none` dengan bootloader Limine.
 

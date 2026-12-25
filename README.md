@@ -60,3 +60,78 @@ cargo build --package asl-kernel-bin --target x86_64-unknown-none --release --fe
 - [Referensi Teknis & Batasan V1.0.3](docs/V1.0.3/ASL_V1.0.3_TECHNICAL_REFERENCE.md)
 - [Draft Release Notes GitHub V1.0.3](docs/V1.0.3/ASL_V1.0.3_GITHUB_RELEASE_NOTES.md)
 - [Indeks Dokumentasi V1.0.3](docs/V1.0.3/ASL_V1.0.3_DOCUMENTATION_INDEX.md)
+
+---
+
+## Pengembangan v1.0.4 — Phase 2 (PCI/PCIe & APIC/MSI-X)
+
+**Status:** Dalam Pengembangan (`work/v1.0.4-phase-02-pci`) — Belum Dirilis  
+**Laporan Teknis:** [PHASE_02_PCI_INTERRUPT_IMPLEMENTATION_REPORT.md](PHASE_02_PCI_INTERRUPT_IMPLEMENTATION_REPORT.md)
+
+### Perbandingan Kemampuan (v1.0.3 vs v1.0.4 Phase 2)
+
+| Fitur / Kemampuan | v1.0.3 | v1.0.4 (Phase 2) | Klasifikasi Verifikasi |
+|---|---|---|---|
+| PCI Bus Enumeration (Bus 0..255, BDF) | Dasar | **Diperluas** | **QEMU Verified** (6 devices on Bus 0) + **Unit-Test Verified** |
+| PCI BAR Resource Probing & Validation | Parsial | **Lengkap** (Mem32/Mem64/IO, size probe) | **Implemented** + **Unit-Test Verified** |
+| PCI Capability List & PCIe Capability Parsing | Tidak | **Lengkap** (loop-bounded, `>= 0x40`) | **Implemented** + **Unit-Test Verified** |
+| MSI & MSI-X Capability & Table/PBA Validation | Tidak | **Lengkap** (BAR bounds & vector check) | **Implemented** + **Unit-Test Verified** |
+| Local APIC & Timer | Aktif | **Dipertahankan** | **QEMU Verified** + **Unit-Test Verified** |
+| IOAPIC Infrastructure (`IOREGSEL`/`IOWIN`, routing, masking) | Tidak | **Lengkap** (mock MMIO + hardware trait) | **Implemented** + **Unit-Test Verified** |
+| Interrupt Controller & Vector Allocator (`0x21..=0xFE`) | Tidak | **Lengkap** (allocation-free dispatch) | **Implemented** + **Unit-Test Verified** |
+| MSI Message Encoding (`0xFEE0_0000`) | Tidak | **Lengkap** | **Implemented** + **Unit-Test Verified** |
+| Intel VT-d DMA Remapping (`QM-01`) | Aktif | **Dipertahankan** | **QEMU Verified** (`marker_found=True`) |
+| NVMe & VirtIO Regressions (`asl-storage`) | **100/100 PASS** | **100/100 PASS** | **Unit-Test Verified** |
+| Live Hardware MSI/MSI-X IRQ Firing | Tidak | **Planned** | **Planned** / **Physical Hardware NOT TESTED** |
+| Physical Hardware Tested | 0 devices | **0 devices** | **Physical Hardware NOT TESTED** |
+
+---
+
+## Pengembangan v1.0.4 — Phase 3 (Full Network Stack)
+
+**Status:** Dalam Pengembangan (`work/v1.0.4-phase-02-pci`) — Belum Dirilis  
+**Laporan Teknis:** [PHASE_03_NETWORK_STACK_IMPLEMENTATION_REPORT.md](PHASE_03_NETWORK_STACK_IMPLEMENTATION_REPORT.md)
+
+| Fitur / Kemampuan (`asl-net`) | Status | Klasifikasi Verifikasi |
+|---|---|---|
+| Network Core & Ethernet II (`PacketBuffer`, `NetDevice`, `MTU=1500`) | **Implemented** | **Unit-Test Verified** |
+| ARP & Bounded ARP Cache (`16` entries, TTL expiry) | **Implemented** | **Unit-Test Verified** |
+| IPv4 Header, Checksum & Fragment Rejection | **Implemented** | **Unit-Test Verified** |
+| ICMP Echo Request/Reply | **Implemented** | **Unit-Test Verified** |
+| UDP Datagram & Pseudo-Header Checksum | **Implemented** | **Unit-Test Verified** |
+| TCP State Machine & Bounded RX/TX Buffers | **Implemented** | **Unit-Test Verified** |
+| DHCP Client State Machine & Lease Renewal | **Implemented** | **Unit-Test Verified** |
+| Bounded Socket API (`MAX_SOCKETS = 8`, UDP/TCP) | **Implemented** | **Unit-Test Verified** |
+| VirtIO-Net Driver (`VirtioNetDevice`, 16-slot RX/TX) | **Implemented** | **Unit-Test Verified** |
+| IPv4 Fragmentation Reassembly | **Unsupported** | Safely rejected (`FragmentationUnsupported`) |
+| Live QEMU SLIRP/TAP & Physical NIC | **Planned** | **Physical Hardware NOT TESTED** |
+
+---
+
+## Pengembangan v1.0.4 — Phase 4 (Standardized Driver Framework & Hardware Discovery)
+
+**Status:** **COMPLETE** (Missions 4.1–4.4 Verified; Belum Dirilis)  
+**Hardware Compatibility Matrix (HCL):** [PHASE_04_MISSION_4.4_HARDWARE_COMPATIBILITY_MATRIX.md](PHASE_04_MISSION_4.4_HARDWARE_COMPATIBILITY_MATRIX.md)
+
+- **4.1 Hardware Discovery & Inventory:** `HardwareInventory` (`MAX_PCI_DEVICES = 64`), **Unit-Test Verified** + **QEMU Verified** (`[ASL-INV] Device Inventory Count: 6`).
+- **4.2 Standardized Driver Framework:** `DriverRegistry` (`MAX_DRIVERS = 16`), `DriverManager`, `ResourceTable` (`MAX_RESOURCE_CLAIMS = 64`), IRQ & DMA integration, **Unit-Test Verified** + **QEMU Verified** (`[ASL-DRV] Device Bound: 00:2.0 -> virtio-net-legacy`).
+- **4.3 Framework Validation:** `asl-driver-pci` (`12/12`), `asl-hal` (`34/34`), `asl-net` (`16/16`), `asl-storage` (`100/100`), QEMU `q35` boot **PASS**.
+- **4.4 Hardware Compatibility Matrix:** Evidence-based HCL; **Physical Hardware Tested: 0 devices (`NOT TESTED`)**.
+
+
+---
+
+## Perbandingan Versi (v1.0.3 → v1.0.4)
+
+**Status Rilis v1.0.4:** **HOLD** (Phases 01–06 **COMPLETE** dalam cakupan QEMU/unit; Phase 07 **PARTIAL** — bare-metal **WAIVED FOR v1.0.4 ONLY / NOT TESTED**, `IST1` runtime bounds **PARTIAL**, COM1 **PAUSED / NOT READY**; Phase 08 **PARTIAL** — Security & Regression **PASS**, release artifacts **HOLD**).
+
+| Area | v1.0.3 | v1.0.4 | Status & Bukti |
+|---|---|---|---|
+| **A. PCI / PCIe / Interrupts** | Dasar | Modern VirtIO PCI capability discovery, MSI-X interrupt path, device-generated IRQ dispatch & EOI, Used Ring & interrupt validation | **COMPLETE** (QEMU + Unit-Test Verified) |
+| **B. Network** | L2 TX/RX terisolasi | Ethernet II, ARP, IPv4, ICMP, UDP, DNS, DHCP (Discover/Offer/Request/ACK), Static IPv4, TCP (handshake, payload echo, close), VirtIO-Net | **COMPLETE** (QEMU + `asl-net` 19/19 PASS) |
+| **C. Memory Management** | HHDM & `BuddyAllocator` dasar | MMIO mapping & validation, active CR3/PML4 mapping, buddy allocator & heap, guard pages & `#PF` diagnostics | **COMPLETE** (QEMU + `asl-memory` 18/18 PASS) |
+| **D. Process & Scheduler** | Ring 3 Q1 | Kernel-space multitasking, timer preemption, AFDX IPC; *user-mode process isolation: NOT TESTED dalam Phase 5* | **COMPLETE** (`asl-sched` 12/12, `asl-afdx-ipc` 4/4 PASS) |
+| **E. Filesystem & Storage** | NVMe & VirtIO-blk 4 KiB | VFS, RamFS, VirtIO-blk I/O, FAT32 mount, enumerasi, create, write, readback *(tanpa klaim durabilitas reboot/power-loss)* | **COMPLETE** (QEMU + `asl-storage` 100/100 PASS) |
+| **F. SMP & ACPI** | Tidak ada | MADT/MCFG discovery, QEMU SMP (1/2/4/6 CPU, 8 GiB), concurrent AP execution; *physical hardware: NOT TESTED* | **PARTIAL** (QEMU **PASS**; Bare-metal **WAIVED FOR v1.0.4 ONLY / NOT TESTED**) |
+| **G. Security & Reliability** | Dasar | `#UD`/`#GP`/`#PF`/`#DF` handlers (**PASS**), `IST1` source config (**PASS**), `IST1` runtime bounds (**PARTIAL**), `MEM-01` (**LOW**), Regression (**189/189 PASS**) | **PARTIAL** (Security & Regression **PASS**; `PRIV-01` **PARTIAL**) |
+| **H. Governance & Compatibility** | 0 physical devices | Bare-metal waiver (**v1.0.4 ONLY**), Physical hardware (**NOT TESTED**), Physical COM1 (**PAUSED / NOT READY**) | **HOLD** (Publikasi menunggu otorisasi rilis terpisah) |

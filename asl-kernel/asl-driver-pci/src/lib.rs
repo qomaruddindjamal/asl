@@ -9,6 +9,10 @@
 
 #![no_std]
 
+pub mod capabilities;
+pub mod framework;
+pub mod inventory;
+
 /// Kapasitas maksimum perangkat PCI yang dapat ditampung dalam buffer statis
 pub const MAX_PCI_DEVICES: usize = 64;
 

@@ -123,7 +123,8 @@ cargo build --package asl-kernel-bin --target x86_64-unknown-none --release --fe
 
 ## Perbandingan Versi (v1.0.3 → v1.0.4)
 
-**Status Rilis v1.0.4:** **HOLD** (Phases 01–06 **COMPLETE** dalam cakupan QEMU/unit; Phase 07 **PARTIAL** — bare-metal **WAIVED FOR v1.0.4 ONLY / NOT TESTED**, `IST1` runtime bounds **PARTIAL**, COM1 **PAUSED / NOT READY**; Phase 08 **PARTIAL** — Security & Regression **PASS**, release artifacts **HOLD**).
+**Status Rilis v1.0.4:** **Released — ASL Kernel v1.0.4** ([GitHub Release v1.0.4](https://github.com/qomaruddindjamal/asl/releases/tag/v1.0.4) | Dokumentasi: [docs/V1.0.4/README.md](docs/V1.0.4/README.md))  
+(Phases 01–06 **COMPLETE** dalam cakupan QEMU/unit; Phase 07 **PARTIAL** — bare-metal **WAIVED FOR v1.0.4 ONLY / NOT TESTED**, `PRIV-01` / `IST1` runtime bounds **PARTIAL**, COM1 **PAUSED / NOT READY**; Phase 08 Security & Regression **PASS**).
 
 | Area | v1.0.3 | v1.0.4 | Status & Bukti |
 |---|---|---|---|

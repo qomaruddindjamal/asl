@@ -31,7 +31,7 @@ pub const HIST_TIDAK_MEMANDANG: usize = usize::MAX;
 
 /// Identitas rilis kernel: SATU-SUMBER untuk lima situs tampil
 /// (logo, VGA, framebuffer, serial, uname) di asl-kernel-core.
-pub const KERNEL_VERSION: &str = "v1.0.2";
+pub const KERNEL_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 
 /// Awalan prompt shell: SATU-SUMBER. Posisi direktori aktif ditulis setelahnya
 /// oleh [`render_prompt`], jadi awalan ini tidak pernah berubah sendiri.
@@ -2198,7 +2198,7 @@ mod tests {
         assert!(SHELL_PROMPT.ends_with(SHELL_PROMPT_SUFFIX));
         assert!(!SHELL_PROMPT.contains('\\'));
         // Identitas rilis dibaca dari satu konstanta oleh seluruh situs tampil.
-        assert_eq!(KERNEL_VERSION, "v1.0.2");
+        assert_eq!(KERNEL_VERSION, concat!("v", env!("CARGO_PKG_VERSION")));
         assert!(KERNEL_VERSION.starts_with('v'));
     }
 

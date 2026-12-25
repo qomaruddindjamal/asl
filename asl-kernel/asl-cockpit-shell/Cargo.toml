@@ -1,6 +1,6 @@
 [package]
 name = "asl-cockpit-shell"
-version = "0.1.0"
+version = "1.0.5"
 edition = "2021"
 authors = ["ASL Core Avionics Team"]
 description = "Allocation-Free Interactive Cockpit Shell & Command Line Engine for ASL Operating System"

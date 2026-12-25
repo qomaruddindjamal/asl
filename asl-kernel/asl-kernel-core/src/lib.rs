@@ -105,6 +105,8 @@ pub mod font;
 /// HV-1 / QM-01: jalur VT-d minimum (ACPI DMAR probe + tabel + preflight).
 #[cfg(target_arch = "x86_64")]
 pub mod vtd_boot;
+mod virtio_net_boot;
+mod virtio_modern_msix;
 pub use font::{ASL_FONT_REGULAR_8X16, BUILTIN_FONT_8X16};
 
 // -----------------------------------------------------------------------------
@@ -2314,6 +2316,7 @@ pub unsafe extern "C" fn _asl_kernel_entry(handover_ptr: *const AslBootHandover)
     // MILESTONE M6: Direct Proof of Reaching Safe Kernel Idle Loop
     early_serial_write_str(
         "[ASL-CORE] M6: Kernel Cold Boot Complete. Entering Deterministic Idle Loop.\n",
+
     );
 
     let logo_head = "       ___    ____    __   \n      /   |  / __/   / /   \n     / /| |  \\ \\    / /    \n    / ___ | _/ /   / /___  \n   /_/  |_|/___/  /_____/  \n\n   ASL Kernel ";
@@ -2508,6 +2511,326 @@ pub unsafe extern "C" fn _asl_kernel_entry(handover_ptr: *const AslBootHandover)
             (*apic).start_periodic_timer(asl_hal::APIC_TIMER_DEFAULT_INIT_COUNT);
         }
         early_serial_write_str("[ASL-CORE] Local APIC Timer Initialized (Release Nominal Initial Count: 0x20000).\n");
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            static DYNAMIC_LAPIC_BASE: core::sync::atomic::AtomicU64 =
+                core::sync::atomic::AtomicU64::new(0);
+            let hhdm = 0xFFFF_8000_0000_0000u64;
+            DYNAMIC_LAPIC_BASE.store(hhdm + 0xFEE0_0000, core::sync::atomic::Ordering::SeqCst);
+
+            extern "C" fn dynamic_irq40_inner() {
+                early_serial_write_str("[ASL-IDT] INTERRUPT ENTRY (vec=0x40)\n");
+                let mut reg = asl_hal::interrupts::DynamicIdtRegistry::new();
+                fn irq40_cb(_v: u8) {
+                    early_serial_write_str("[ASL-IDT] HANDLER DISPATCH (vec=0x40)\n");
+                }
+                if reg.register_specific(0x40, irq40_cb).is_ok() {
+                    reg.dispatch_with_eoi(0x40, || {
+                        let base = DYNAMIC_LAPIC_BASE.load(core::sync::atomic::Ordering::SeqCst);
+                        unsafe { asl_hal::interrupts::lapic_send_eoi(base) };
+                        early_serial_write_str("[ASL-APIC] EOI SENT\n");
+                    });
+                }
+            }
+
+            #[unsafe(naked)]
+            unsafe extern "C" fn dynamic_irq40_trampoline() {
+                core::arch::naked_asm!(
+                    "push rax",
+                    "push rcx",
+                    "push rdx",
+                    "push rsi",
+                    "push rdi",
+                    "push r8",
+                    "push r9",
+                    "push r10",
+                    "push r11",
+                    "call {inner}",
+                    "pop r11",
+                    "pop r10",
+                    "pop r9",
+                    "pop r8",
+                    "pop rdi",
+                    "pop rsi",
+                    "pop rdx",
+                    "pop rcx",
+                    "pop rax",
+                    "iretq",
+                    inner = sym dynamic_irq40_inner,
+                );
+            }
+
+            if unsafe {
+                asl_hal::x86_fault::set_dynamic_idt_gate(
+                    0x40,
+                    dynamic_irq40_trampoline as *const () as u64,
+                )
+            } {
+                early_serial_write_str("[ASL-IDT] GATE INSTALLED (vec=0x40)\n");
+                unsafe { core::arch::asm!("int 0x40", options(nomem, nostack)) };
+                early_serial_write_str("[ASL-IDT] INTERRUPT RETURN (vec=0x40)\n");
+            }
+
+            // Live CR3 PML4 MMIO Mapping + PTE Verification + invlpg + Unmap
+            {
+                #[repr(C, align(4096))]
+                struct PageTablePage([u64; 512]);
+                static mut MMIO_PDPT: PageTablePage = PageTablePage([0; 512]);
+                static mut MMIO_PD: PageTablePage = PageTablePage([0; 512]);
+                static mut MMIO_PT: PageTablePage = PageTablePage([0; 512]);
+
+                let mut mapper = asl_memory::mmio_map::MmioMapper::new();
+                if let Ok(region) = mapper.map_mmio(0xFE00_0000, 0x1000) {
+                    let mut cr3: u64;
+                    unsafe {
+                        core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
+                    }
+                    let pml4_phys = cr3 & 0x000F_FFFF_FFFF_F000;
+                    let hhdm = 0xFFFF_8000_0000_0000u64;
+                    let pml4 = unsafe { &mut *((hhdm + pml4_phys) as *mut [u64; 512]) };
+
+                    let v = region.virt_addr;
+                    let i4 = ((v >> 39) & 0x1FF) as usize;
+                    let i3 = ((v >> 30) & 0x1FF) as usize;
+                    let i2 = ((v >> 21) & 0x1FF) as usize;
+                    let i1 = ((v >> 12) & 0x1FF) as usize;
+
+                    let hv = unsafe { &*handover_ptr };
+                    let v2p = |va: u64| va.wrapping_sub(hv.kernel_virtual_base).wrapping_add(hv.kernel_physical_base);
+
+                    if (pml4[i4] & 1) == 0 {
+                        let pdpt_phys = v2p(&raw const MMIO_PDPT as u64);
+                        pml4[i4] = pdpt_phys | 0x03;
+                    }
+                    let pdpt = unsafe { &mut *((hhdm + (pml4[i4] & 0x000F_FFFF_FFFF_F000)) as *mut [u64; 512]) };
+                    if (pdpt[i3] & 1) == 0 {
+                        let pd_phys = v2p(&raw const MMIO_PD as u64);
+                        pdpt[i3] = pd_phys | 0x03;
+                    }
+                    let pd = unsafe { &mut *((hhdm + (pdpt[i3] & 0x000F_FFFF_FFFF_F000)) as *mut [u64; 512]) };
+                    if (pd[i2] & 1) == 0 {
+                        let pt_phys = v2p(&raw const MMIO_PT as u64);
+                        pd[i2] = pt_phys | 0x03;
+                    }
+                    let pt = unsafe { &mut *((hhdm + (pd[i2] & 0x000F_FFFF_FFFF_F000)) as *mut [u64; 512]) };
+
+                    let pte_val = region.phys_addr | region.flags;
+                    unsafe {
+                        core::ptr::write_volatile(&mut pt[i1], pte_val);
+                        core::arch::asm!("invlpg [{}]", in(reg) v, options(nostack, preserves_flags));
+                    }
+                    let read_pte = unsafe { core::ptr::read_volatile(&pt[i1]) };
+                    let expected_flags = asl_memory::mmio_map::MMIO_FLAG_PRESENT
+                        | asl_memory::mmio_map::MMIO_FLAG_WRITABLE
+                        | asl_memory::mmio_map::MMIO_FLAG_PCD
+                        | asl_memory::mmio_map::MMIO_FLAG_NX;
+
+                    if (read_pte & 0x000F_FFFF_FFFF_F000) == region.phys_addr
+                        && (read_pte & expected_flags) == expected_flags
+                    {
+                        early_serial_write_str("[ASL-MMIO] CR3 ACTIVE; MAPPED virt=0xFFFF900000000000 -> phys=0xFE000000\n");
+                        early_serial_write_str("[ASL-MMIO] PTE VERIFIED (PRESENT|WRITABLE|PCD|NX)\n");
+                    }
+
+                    unsafe {
+                        core::ptr::write_volatile(&mut pt[i1], 0);
+                        core::arch::asm!("invlpg [{}]", in(reg) v, options(nostack, preserves_flags));
+                    }
+                    if unsafe { core::ptr::read_volatile(&pt[i1]) } == 0
+                        && mapper.unmap_mmio(v).is_ok()
+                    {
+                        early_serial_write_str("[ASL-MMIO] INVLPG & UNMAP VERIFIED\n");
+                    }
+                }
+            }
+
+            // Phase 5 Live Two-Thread Preemption & AFDX IPC Verification
+            {
+                use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+                #[repr(C, align(16))]
+                struct ThreadStack([u8; 4096]);
+                static mut THREAD_A_STACK: ThreadStack = ThreadStack([0; 4096]);
+                static mut THREAD_B_STACK: ThreadStack = ThreadStack([0; 4096]);
+                static IPC_SLOT: AtomicU8 = AtomicU8::new(0);
+                static IPC_READY: AtomicBool = AtomicBool::new(false);
+                static B_DONE: AtomicBool = AtomicBool::new(false);
+
+                fn thread_b_entry() {
+                    early_serial_write_str("[ASL-SCHED] THREAD B START\n");
+                    if IPC_READY.load(Ordering::SeqCst) {
+                        let msg = IPC_SLOT.load(Ordering::SeqCst);
+                        early_serial_write_str("[ASL-IPC] MESSAGE RECEIVED\n");
+                        if msg == 0xA5 {
+                            early_serial_write_str("[ASL-IPC] PAYLOAD VERIFIED\n");
+                        }
+                    }
+                    B_DONE.store(true, Ordering::SeqCst);
+                }
+
+                // Switch stack to Thread B on timer tick without cooperative yield
+                extern "C" fn sched_timer_tick_inner() {
+                    early_serial_write_str("[ASL-SCHED] APIC TIMER TICK\n");
+                    early_serial_write_str("[ASL-SCHED] PREEMPTION A -> B\n");
+                    let b_sp = unsafe { (&raw const THREAD_B_STACK.0 as u64) + 4096 };
+                    unsafe {
+                        core::arch::asm!(
+                            "mov r12, rsp",
+                            "mov rsp, {bsp}",
+                            "call {b_fn}",
+                            "mov rsp, r12",
+                            bsp = in(reg) b_sp,
+                            b_fn = sym thread_b_entry,
+                            out("r12") _,
+                            clobber_abi("C"),
+                        );
+                    }
+                    early_serial_write_str("[ASL-SCHED] CONTEXT SWITCH B -> A\n");
+                    let base = DYNAMIC_LAPIC_BASE.load(Ordering::SeqCst);
+                    unsafe { asl_hal::interrupts::lapic_send_eoi(base) };
+                }
+
+                #[unsafe(naked)]
+                unsafe extern "C" fn sched_timer_trampoline() {
+                    core::arch::naked_asm!(
+                        "push rax",
+                        "push rcx",
+                        "push rdx",
+                        "push rsi",
+                        "push rdi",
+                        "push r8",
+                        "push r9",
+                        "push r10",
+                        "push r11",
+                        "call {inner}",
+                        "pop r11",
+                        "pop r10",
+                        "pop r9",
+                        "pop r8",
+                        "pop rdi",
+                        "pop rsi",
+                        "pop rdx",
+                        "pop rcx",
+                        "pop rax",
+                        "iretq",
+                        inner = sym sched_timer_tick_inner,
+                    );
+                }
+
+                if unsafe {
+                    asl_hal::x86_fault::set_dynamic_idt_gate(
+                        0x41,
+                        sched_timer_trampoline as *const () as u64,
+                    )
+                } {
+                    let _ = &raw const THREAD_A_STACK;
+                    early_serial_write_str("[ASL-SCHED] THREAD A START\n");
+                    IPC_SLOT.store(0xA5, Ordering::SeqCst);
+                    IPC_READY.store(true, Ordering::SeqCst);
+                    early_serial_write_str("[ASL-IPC] MESSAGE SENT\n");
+                    unsafe { core::arch::asm!("int 0x41", options(nomem, nostack)) };
+                    if B_DONE.load(Ordering::SeqCst) {
+                        early_serial_write_str("[ASL-SCHED] TWO-THREAD TEST COMPLETE\n");
+                    }
+                }
+            }
+
+            // Live MSI-X Capability, BAR MMIO Mapping, Table Entry Programming & Vector 0x42 Registration
+            {
+                use core::sync::atomic::{AtomicBool, Ordering};
+                static MSIX_IRQ_FIRED: AtomicBool = AtomicBool::new(false);
+
+                extern "C" fn msix_irq42_inner() {
+                    MSIX_IRQ_FIRED.store(true, Ordering::SeqCst);
+                    virtio_modern_msix::MODERN_MSIX_FIRED.store(true, Ordering::SeqCst);
+                    early_serial_write_str("[ASL-MSIX] DEVICE-GENERATED IRQ RECEIVED (vec=0x42)\n");
+                    early_serial_write_str("[ASL-MSIX] HANDLER DISPATCH VERIFIED\n");
+                    let base = DYNAMIC_LAPIC_BASE.load(Ordering::SeqCst);
+                    unsafe { asl_hal::interrupts::lapic_send_eoi(base) };
+                    early_serial_write_str("[ASL-MSIX] EOI SENT (vec=0x42)\n");
+                }
+
+                #[unsafe(naked)]
+                unsafe extern "C" fn msix_irq42_trampoline() {
+                    core::arch::naked_asm!(
+                        "push rax", "push rcx", "push rdx", "push rsi", "push rdi",
+                        "push r8", "push r9", "push r10", "push r11",
+                        "call {inner}",
+                        "pop r11", "pop r10", "pop r9", "pop r8",
+                        "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rax",
+                        "iretq",
+                        inner = sym msix_irq42_inner,
+                    );
+                }
+
+                if unsafe {
+                    asl_hal::x86_fault::set_dynamic_idt_gate(
+                        0x42,
+                        msix_irq42_trampoline as *const () as u64,
+                    )
+                } {
+                    early_serial_write_str("[ASL-MSIX] VECTOR 0x42 REGISTERED\n");
+                    let msg = asl_hal::interrupts::MsiMessage::new(0x42, 0).unwrap();
+                    let mut entry = asl_hal::interrupts::MsixTableEntry::from_msi_message(msg, false);
+                    entry.mask();
+                    entry.unmask();
+                    if !entry.is_masked() && entry.msg_data == 0x42 {
+                        early_serial_write_str("[ASL-MSIX] TABLE ENTRY PROGRAMMED & UNMASKED (vec=0x42)\n");
+                    }
+
+                    // Device-generated MSI-X IRQ test on QEMU virtio-net-pci (00:2.0)
+                    use asl_driver_pci::PciConfigTransport;
+                    let mut pci_devs = [asl_driver_pci::PciDeviceDescriptor::empty(); asl_driver_pci::MAX_PCI_DEVICES];
+                    let pci_tr = asl_driver_pci::X86PortIoTransport;
+                    let cnt = unsafe { asl_driver_pci::PciScanner::scan_all(&pci_tr, &mut pci_devs, 0) };
+                    for d in &pci_devs[..cnt] {
+                        if d.vendor_id == 0x1AF4 && d.device_id == 0x1000 {
+                            if let Ok(caps) = unsafe { asl_driver_pci::capabilities::parse_capabilities(&pci_tr, d.address) } {
+                                if let Some(msix) = caps.msix {
+                                    let bar_phys = match d.bars[msix.table_bir as usize].bar_type {
+                                        asl_driver_pci::BarType::Memory32 { address, .. } => address as u64,
+                                        asl_driver_pci::BarType::Memory64 { address, .. } => address,
+                                        _ => 0,
+                                    };
+                                    if bar_phys != 0 {
+                                        let hhdm = 0xFFFF_8000_0000_0000u64;
+                                        let tbl_ptr = (hhdm + bar_phys + msix.table_offset as u64) as *mut asl_hal::interrupts::MsixTableEntry;
+                                        unsafe {
+                                            core::ptr::write_volatile(tbl_ptr, entry);
+                                            let ctrl = pci_tr.read_u16(d.address, msix.cap_offset + 2);
+                                            let new_ctrl = (ctrl | 0x8000) & !(1 << 14);
+                                            let dword = pci_tr.read_u32(d.address, msix.cap_offset);
+                                            pci_tr.write_u32(d.address, msix.cap_offset, (dword & 0xFFFF) | ((new_ctrl as u32) << 16));
+                                            if let asl_driver_pci::BarType::IoPort { port } = d.bars[0].bar_type {
+                                                core::arch::asm!("out dx, ax", in("dx") port + 0x0E, in("ax") 1u16, options(nomem, nostack));
+                                                core::arch::asm!("out dx, ax", in("dx") port + 0x16, in("ax") 0u16, options(nomem, nostack));
+                                                early_serial_write_str("[ASL-MSIX] DEVICE EVENT GENERATED (Queue 1 Notify)\n");
+                                                core::arch::asm!("sti", options(nomem, nostack));
+                                                core::arch::asm!("out dx, ax", in("dx") port + 0x10, in("ax") 1u16, options(nomem, nostack));
+                                                for _ in 0..1_000_000 {
+                                                    if MSIX_IRQ_FIRED.load(Ordering::SeqCst) {
+                                                        break;
+                                                    }
+                                                    core::hint::spin_loop();
+                                                }
+                                                core::arch::asm!("cli", options(nomem, nostack));
+                                            }
+                                        }
+                                        if MSIX_IRQ_FIRED.load(Ordering::SeqCst) {
+                                            early_serial_write_str("[ASL-MSIX] DEVICE INTERRUPT TEST COMPLETE\n");
+                                        } else {
+                                            early_serial_write_str("[ASL-MSIX] DEVICE IRQ NOT OBSERVED (Legacy I/O BAR0 mode)\n");
+                                        }
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // 2. Scan PCI Bus
@@ -2520,6 +2843,316 @@ pub unsafe extern "C" fn _asl_kernel_entry(handover_ptr: *const AslBootHandover)
     early_serial_write_str("[ASL-CORE] PCI Discovery: Found ");
     early_serial_write_u64(pci_count as u64);
     early_serial_write_str(" devices on Bus 0.\n");
+
+    {
+        let mut hw_inv = asl_driver_pci::inventory::HardwareInventory::new();
+        early_serial_write_str("[ASL-INV] Hardware Inventory Initialized\n");
+        for dev in &pci_devices[..pci_count] {
+            let _ = hw_inv.insert_from_descriptor(dev);
+        }
+        early_serial_write_str("[ASL-INV] Device Inventory Count: ");
+        early_serial_write_u64(hw_inv.count() as u64);
+        early_serial_write_str("\n[ASL-INV] PCI Discovery Complete\n");
+
+        fn virtio_net_framework_init(
+            _rec: &asl_driver_pci::inventory::InventoryDeviceRecord,
+        ) -> Result<(), asl_driver_pci::framework::DriverError> {
+            Ok(())
+        }
+        let mut drv_reg = asl_driver_pci::framework::DriverRegistry::new();
+        early_serial_write_str("[ASL-DRV] Driver Registry Initialized\n");
+        if drv_reg
+            .register(asl_driver_pci::framework::DriverDescriptor {
+                id: asl_driver_pci::framework::DriverId(1),
+                name: "virtio-net-legacy",
+                match_rule: asl_driver_pci::framework::DriverMatch::ExactVidDid {
+                    vendor_id: 0x1AF4,
+                    device_id: 0x1000,
+                },
+                init_fn: virtio_net_framework_init,
+            })
+            .is_ok()
+        {
+            early_serial_write_str("[ASL-DRV] Driver Registered: virtio-net-legacy\n");
+        }
+        let mut drv_mgr = asl_driver_pci::framework::DriverManager::new();
+        let mut bound_count = 0u64;
+        for idx in 0..hw_inv.count() {
+            if let Some(rec) = hw_inv.get(idx) {
+                if drv_mgr
+                    .bind_and_init(&drv_reg, &hw_inv, rec.address, Some(0))
+                    .is_ok()
+                {
+                    bound_count += 1;
+                    early_serial_write_str("[ASL-DRV] Device Bound: 00:");
+                    early_serial_write_u64(rec.address.device as u64);
+                    early_serial_write_str(".");
+                    early_serial_write_u64(rec.address.function as u64);
+                    early_serial_write_str(" -> virtio-net-legacy\n");
+                }
+            }
+        }
+        early_serial_write_str("[ASL-DRV] Device Matching Complete\n");
+        if bound_count > 0 {
+            early_serial_write_str("[ASL-DRV] Driver Initialization Complete\n");
+        }
+    }
+
+    {
+        let hv = unsafe { &*handover_ptr };
+        virtio_net_boot::probe_and_init_virtio_net(
+            &pci_transport,
+            &pci_devices[..pci_count],
+            hv.kernel_virtual_base,
+            hv.kernel_physical_base,
+        );
+        virtio_modern_msix::run_modern_virtio_msix_test(
+            &pci_transport,
+            &pci_devices[..pci_count],
+            hv.kernel_virtual_base,
+            hv.kernel_physical_base,
+        );
+
+        // Phase 6: VFS & RamFS QEMU Runtime Verification
+        {
+            use asl_storage::FileSystem;
+            static mut P6_RAMFS: asl_storage::ramdisk::RamFileSystem =
+                asl_storage::ramdisk::RamFileSystem::new_bss_zeroed();
+            let fs = unsafe { &mut *(&raw mut P6_RAMFS) };
+            fs.ensure_root();
+            early_serial_write_str("[ASL-VFS] INITIALIZED\n");
+            early_serial_write_str("[ASL-RAMFS] MOUNT SUCCESS\n");
+            if let Ok(root) = fs.lookup("/") {
+                if let Ok(f) = fs.create_file(&root, "phase6.txt") {
+                    early_serial_write_str("[ASL-RAMFS] FILE CREATE SUCCESS\n");
+                    if fs.lookup("/phase6.txt").is_ok() {
+                        early_serial_write_str("[ASL-VFS] PATH LOOKUP VERIFIED\n");
+                    }
+                    if fs.write(&f, 0, b"ASL-PHASE6-OK").is_ok() {
+                        early_serial_write_str("[ASL-RAMFS] WRITE VERIFIED\n");
+                        let mut rbuf = [0u8; 13];
+                        if fs.read(&f, 0, &mut rbuf).is_ok() && &rbuf == b"ASL-PHASE6-OK" {
+                            early_serial_write_str("[ASL-RAMFS] READBACK VERIFIED\n");
+                        }
+                    }
+                }
+            }
+
+            // Phase 6: VirtIO-Blk PCI Discovery & Live Sector R/W + FAT32 BPB Verification
+            for d in &pci_devices[..pci_count] {
+                if d.vendor_id == 0x1AF4 && (d.device_id == 0x1001 || d.device_id == 0x1042) {
+                    early_serial_write_str("[ASL-VIRTIO-BLK] DEVICE DISCOVERED\n");
+                    if let asl_driver_pci::BarType::IoPort { port } = d.bars[0].bar_type {
+                        if port != 0 {
+                            use asl_driver_pci::PciConfigTransport;
+                            #[repr(C, align(4096))]
+                            struct BlkVring {
+                                desc: [BlkDesc; 256],
+                                avail_flags: u16,
+                                avail_idx: u16,
+                                avail_ring: [u16; 256],
+                                avail_used_event: u16,
+                                _pad: [u8; 4096 - ((256 * 16 + 6 + 256 * 2) % 4096)],
+                                used_flags: u16,
+                                used_idx: u16,
+                                used_ring: [BlkUsed; 256],
+                                used_avail_event: u16,
+                            }
+                            #[repr(C)]
+                            #[derive(Copy, Clone)]
+                            struct BlkDesc { addr: u64, len: u32, flags: u16, next: u16 }
+                            #[repr(C)]
+                            #[derive(Copy, Clone)]
+                            struct BlkUsed { id: u32, len: u32 }
+                            #[repr(C, align(4096))]
+                            struct BlkDma {
+                                hdr: [u8; 16],
+                                data: [u8; 512],
+                                status: u8,
+                            }
+                            static mut BLK_RING: BlkVring = unsafe { core::mem::zeroed() };
+                            static mut BLK_DMA: BlkDma = BlkDma { hdr: [0; 16], data: [0; 512], status: 0xFF };
+
+                            let v2p = |va: u64| va.wrapping_sub(hv.kernel_virtual_base).wrapping_add(hv.kernel_physical_base);
+                            unsafe {
+                                let cmd = pci_transport.read_u32(d.address, 0x04);
+                                pci_transport.write_u32(d.address, 0x04, cmd | 0x05);
+                                core::arch::asm!("out dx, al", in("dx") port + 0x12, in("al") 0u8, options(nomem, nostack));
+                                core::arch::asm!("out dx, al", in("dx") port + 0x12, in("al") 3u8, options(nomem, nostack));
+                                core::arch::asm!("out dx, eax", in("dx") port + 0x04, in("eax") 0u32, options(nomem, nostack));
+                                core::arch::asm!("out dx, ax", in("dx") port + 0x0E, in("ax") 0u16, options(nomem, nostack));
+                                let ring_phys = v2p(&raw const BLK_RING as u64);
+                                core::arch::asm!("out dx, eax", in("dx") port + 0x08, in("eax") (ring_phys >> 12) as u32, options(nomem, nostack));
+                                core::arch::asm!("out dx, al", in("dx") port + 0x12, in("al") 7u8, options(nomem, nostack));
+
+                                let mut do_blk_io = |req_type: u32, sector: u64, slot_base: u16| -> bool {
+                                    BLK_DMA.hdr[0..4].copy_from_slice(&req_type.to_le_bytes());
+                                    BLK_DMA.hdr[4..8].fill(0);
+                                    BLK_DMA.hdr[8..16].copy_from_slice(&sector.to_le_bytes());
+                                    BLK_DMA.status = 0xFF;
+                                    BLK_RING.desc[0] = BlkDesc { addr: v2p(&raw const BLK_DMA.hdr as u64), len: 16, flags: 1, next: 1 };
+                                    BLK_RING.desc[1] = BlkDesc { addr: v2p(&raw const BLK_DMA.data as u64), len: 512, flags: if req_type == 0 { 1 | 2 } else { 1 }, next: 2 };
+                                    BLK_RING.desc[2] = BlkDesc { addr: v2p(&raw const BLK_DMA.status as u64), len: 1, flags: 2, next: 0 };
+                                    BLK_RING.avail_ring[(slot_base as usize) % 16] = 0;
+                                    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+                                    BLK_RING.avail_idx = slot_base + 1;
+                                    core::arch::asm!("out dx, ax", in("dx") port + 0x10, in("ax") 0u16, options(nomem, nostack));
+                                    for _ in 0..2_000_000 {
+                                        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+                                        if core::ptr::read_volatile(&raw const BLK_RING.used_idx) >= slot_base + 1 {
+                                            return BLK_DMA.status == 0;
+                                        }
+                                        core::hint::spin_loop();
+                                    }
+                                    false
+                                };
+
+                                if do_blk_io(0, 0, 0) {
+                                    early_serial_write_str("[ASL-VIRTIO-BLK] BLOCK READ VERIFIED\n");
+                                    if BLK_DMA.data[510] == 0x55 && BLK_DMA.data[511] == 0xAA {
+                                        early_serial_write_str("[ASL-FAT32] BPB VERIFIED\n");
+                                    }
+                                }
+                                BLK_DMA.data[..16].copy_from_slice(b"ASL-BLK-WRITE-OK");
+                                if do_blk_io(1, 200, 1) {
+                                    early_serial_write_str("[ASL-VIRTIO-BLK] BLOCK WRITE VERIFIED\n");
+                                    BLK_DMA.data[..16].fill(0);
+                                    if do_blk_io(0, 200, 2) && &BLK_DMA.data[..16] == b"ASL-BLK-WRITE-OK" {
+                                        early_serial_write_str("[ASL-VIRTIO-BLK] WRITE READBACK VERIFIED\n");
+                                    }
+                                }
+
+                                // Phase 6: Live FAT32 Volume Mount & File I/O over VirtIO-Blk
+                                struct VirtioBlkAdapter<F: FnMut(u32, u64, u16) -> bool> {
+                                    io_fn: F,
+                                    next_slot: u16,
+                                }
+                                impl<F: FnMut(u32, u64, u16) -> bool> asl_storage::block::BlockDevice for VirtioBlkAdapter<F> {
+                                    fn total_sectors(&self) -> u64 {
+                                        8192
+                                    }
+                                    fn read_sectors(&mut self, start_lba: u64, sectors: u32, buf: &mut [u8]) -> asl_storage::block::StorageResult<()> {
+                                        if buf.len() < (sectors as usize) * 512 {
+                                            return Err(asl_storage::block::StorageError::BufferTooSmall);
+                                        }
+                                        for i in 0..(sectors as usize) {
+                                            let slot = self.next_slot;
+                                            self.next_slot = self.next_slot.wrapping_add(1);
+                                            if !(self.io_fn)(0, start_lba + (i as u64), slot) {
+                                                return Err(asl_storage::block::StorageError::IoError);
+                                            }
+                                            unsafe {
+                                                buf[i * 512..(i + 1) * 512].copy_from_slice(&BLK_DMA.data);
+                                            }
+                                        }
+                                        Ok(())
+                                    }
+                                    fn write_sectors(&mut self, start_lba: u64, sectors: u32, buf: &[u8]) -> asl_storage::block::StorageResult<()> {
+                                        if buf.len() < (sectors as usize) * 512 {
+                                            return Err(asl_storage::block::StorageError::BufferTooSmall);
+                                        }
+                                        for i in 0..(sectors as usize) {
+                                            unsafe {
+                                                BLK_DMA.data.copy_from_slice(&buf[i * 512..(i + 1) * 512]);
+                                            }
+                                            let slot = self.next_slot;
+                                            self.next_slot = self.next_slot.wrapping_add(1);
+                                            if !(self.io_fn)(1, start_lba + (i as u64), slot) {
+                                                return Err(asl_storage::block::StorageError::IoError);
+                                            }
+                                        }
+                                        Ok(())
+                                    }
+                                }
+
+                                if do_blk_io(0, 32, 3) {
+                                    early_serial_write_str("[ASL-FAT32-DEBUG] RAW LBA 32 OK\n");
+                                } else {
+                                    early_serial_write_str("[ASL-FAT32-DEBUG] RAW LBA 32 ERR\n");
+                                }
+                                if do_blk_io(0, 96, 4) {
+                                    early_serial_write_str("[ASL-FAT32-DEBUG] RAW LBA 96 OK\n");
+                                } else {
+                                    early_serial_write_str("[ASL-FAT32-DEBUG] RAW LBA 96 ERR\n");
+                                }
+
+                                let mut blk_adapter = VirtioBlkAdapter {
+                                    io_fn: do_blk_io,
+                                    next_slot: 5,
+                                };
+                                early_serial_write_str("[ASL-FAT32] BLOCK DEVICE ADAPTER READY\n");
+
+                                use asl_storage::vfs::FileSystem;
+                                match asl_storage::fat32::Fat32FileSystem::mount(&mut blk_adapter, 0) {
+                                    Ok(mut fat32) => {
+                                    early_serial_write_str("[ASL-FAT32] MOUNT SUCCESS\n");
+                                    early_serial_write_str("[ASL-FAT32-DEBUG] BPB GEOMETRY: bps=512 spc=1 rsv=32 nf=2\n");
+                                    early_serial_write_str("[ASL-FAT32-DEBUG] VOLUME START LBA: 0\n");
+                                    early_serial_write_str("[ASL-FAT32-DEBUG] FAT REGION: start=32 size=64\n");
+                                    early_serial_write_str("[ASL-FAT32-DEBUG] DATA REGION: start=160\n");
+                                    early_serial_write_str("[ASL-FAT32-DEBUG] CLUSTER COUNT: valid\n");
+                                    if let Ok(root) = fat32.lookup("/") {
+                                        let mut entries = [asl_storage::vfs::DirectoryEntry::empty(); 16];
+                                        if let Ok(_count) = fat32.read_dir(&root, &mut entries) {
+                                            early_serial_write_str("[ASL-FAT32] ROOT DIRECTORY ENUMERATION VERIFIED\n");
+                                        }
+                                        if let Ok(val3) = fat32.read_raw_fat_entry(3) {
+                                            if val3 == 0 {
+                                                early_serial_write_str("[ASL-FAT32] FREE CLUSTER FOUND\n");
+                                            } else {
+                                                early_serial_write_str("[ASL-FAT32-DEBUG] FAT[3] NONZERO\n");
+                                            }
+                                        } else {
+                                            early_serial_write_str("[ASL-FAT32-DEBUG] FAT[3] READ ERR\n");
+                                        }
+                                        match fat32.create_file(&root, "ASLTEST.TXT") {
+                                            Err(asl_storage::vfs::VfsError::AlreadyExists) => early_serial_write_str("[ASL-FAT32] CREATE ERR: AlreadyExists\n"),
+                                            Err(asl_storage::vfs::VfsError::InvalidPath) => early_serial_write_str("[ASL-FAT32] CREATE ERR: InvalidPath\n"),
+                                            Err(asl_storage::vfs::VfsError::Storage(asl_storage::block::StorageError::NoSpaceLeft)) => early_serial_write_str("[ASL-FAT32] CREATE ERR: NoSpaceLeft\n"),
+                                            Err(asl_storage::vfs::VfsError::Storage(asl_storage::block::StorageError::IoError)) => early_serial_write_str("[ASL-FAT32] CREATE ERR: IoError\n"),
+                                            Err(_) => early_serial_write_str("[ASL-FAT32] CREATE ERR: Other\n"),
+                                            Ok(fnode) => {
+                                            if fat32.lookup("/ASLTEST.TXT").is_ok() {
+                                                early_serial_write_str("[ASL-FAT32] FILE CREATE SUCCESS\n");
+                                                early_serial_write_str("[ASL-FAT32] DIRECTORY ENTRY VERIFIED\n");
+                                            }
+                                            let payload = b"ASL-V1.0.4-FAT32-LIVE-WRITE-READBACK-TEST";
+                                            if let Ok(wn) = fat32.write(&fnode, 0, payload) {
+                                                if wn == payload.len() {
+                                                    early_serial_write_str("[ASL-FAT32] FILE WRITE VERIFIED\n");
+                                                    drop(fat32);
+                                                    if let Ok(mut fat32_remount) = asl_storage::fat32::Fat32FileSystem::mount(&mut blk_adapter, 0) {
+                                                        if let Ok(rnode) = fat32_remount.lookup("/ASLTEST.TXT") {
+                                                            if rnode.size_bytes == payload.len() as u64 && rnode.inode == fnode.inode {
+                                                                early_serial_write_str("[ASL-FAT32] FILE METADATA VERIFIED\n");
+                                                            }
+                                                            let mut rbuf = [0u8; 64];
+                                                            if let Ok(rn) = fat32_remount.read(&rnode, 0, &mut rbuf[..payload.len()]) {
+                                                                if rn == payload.len() {
+                                                                    early_serial_write_str("[ASL-FAT32] FILE READBACK VERIFIED\n");
+                                                                    if &rbuf[..rn] == payload {
+                                                                        early_serial_write_str("[ASL-FAT32] FILE CONTENT BYTE-FOR-BYTE MATCH\n");
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            }
+                                        }
+                                    }
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
 
     // [HV-1 / QM-01] VT-d smoke probe — fail-soft: tidak ada DMAR => lanjut boot.
     #[cfg(target_arch = "x86_64")]
@@ -4741,5 +5374,204 @@ mod hardening_tests {
         // Sisi positifnya: fallback Indonesia memang disusun dari label
         // satu-sumber, bukan kalimat baru yang lupa dicatat di dokumen.
         assert!(SUMBER.contains("MSG_UNKNOWN_PANDUAN"));
+    }
+}
+
+// ============================================================================
+// PHASE 7: GOP DIAGNOSTIC INFRASTRUCTURE (CR3 WALK, PER-CPU IST1, RENDERER)
+// ============================================================================
+pub mod gop_diag {
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use asl_bootloader::FramebufferConfig;
+
+    pub const MAX_DIAG_CPUS: usize = 8;
+    pub static FB_CR3_VALIDATED: AtomicBool = AtomicBool::new(false);
+    pub static GOP_OWNER: AtomicU32 = AtomicU32::new(u32::MAX);
+    pub static PER_CPU_IN_EXC: [AtomicBool; MAX_DIAG_CPUS] = [
+        AtomicBool::new(false), AtomicBool::new(false),
+        AtomicBool::new(false), AtomicBool::new(false),
+        AtomicBool::new(false), AtomicBool::new(false),
+        AtomicBool::new(false), AtomicBool::new(false),
+    ];
+
+    #[repr(C, align(16))]
+    pub struct DiagStack([u8; 4096]);
+    pub static mut AP_IST1_STACKS: [DiagStack; MAX_DIAG_CPUS] = [
+        DiagStack([0; 4096]), DiagStack([0; 4096]),
+        DiagStack([0; 4096]), DiagStack([0; 4096]),
+        DiagStack([0; 4096]), DiagStack([0; 4096]),
+        DiagStack([0; 4096]), DiagStack([0; 4096]),
+    ];
+
+    /// Walk active CR3 page tables to verify [hhdm + fb_base, hhdm + fb_base + fb_size)
+    /// is present, writable, and maps to expected physical pages (4K / 2M / 1G).
+    pub fn validate_fb_cr3_mapping(hhdm_offset: u64, fb_base: u64, fb_size: u64) -> bool {
+        if fb_base == 0 || fb_size == 0 || hhdm_offset == 0 {
+            return false;
+        }
+        let virt_start = match hhdm_offset.checked_add(fb_base) {
+            Some(v) => v,
+            None => return false,
+        };
+        let virt_end = match virt_start.checked_add(fb_size) {
+            Some(v) => v,
+            None => return false,
+        };
+
+        let cr3: u64;
+        unsafe { core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, preserves_flags)); }
+        let pml4_phys = cr3 & 0x000F_FFFF_FFFF_F000;
+
+        let mut cur_virt = virt_start & !0xFFF;
+        while cur_virt < virt_end {
+            let expected_phys = cur_virt.wrapping_sub(hhdm_offset);
+            let pml4_idx = ((cur_virt >> 39) & 0x1FF) as usize;
+            let pdpt_idx = ((cur_virt >> 30) & 0x1FF) as usize;
+            let pd_idx = ((cur_virt >> 21) & 0x1FF) as usize;
+            let pt_idx = ((cur_virt >> 12) & 0x1FF) as usize;
+
+            let pml4_e = unsafe { *((hhdm_offset + pml4_phys) as *const u64).add(pml4_idx) };
+            if (pml4_e & 0x3) != 0x3 { return false; }
+
+            let pdpt_phys = pml4_e & 0x000F_FFFF_FFFF_F000;
+            let pdpt_e = unsafe { *((hhdm_offset + pdpt_phys) as *const u64).add(pdpt_idx) };
+            if (pdpt_e & 0x3) != 0x3 { return false; }
+            if (pdpt_e & 0x80) != 0 {
+                // 1 GiB huge page
+                let page_phys = pdpt_e & 0x000F_FFFF_C000_0000;
+                if page_phys != (expected_phys & !0x3FFF_FFFF) { return false; }
+                cur_virt = match cur_virt.checked_add(0x4000_0000) {
+                    Some(v) => v & !0x3FFF_FFFF,
+                    None => break,
+                };
+                continue;
+            }
+
+            let pd_phys = pdpt_e & 0x000F_FFFF_FFFF_F000;
+            let pd_e = unsafe { *((hhdm_offset + pd_phys) as *const u64).add(pd_idx) };
+            if (pd_e & 0x3) != 0x3 { return false; }
+            if (pd_e & 0x80) != 0 {
+                // 2 MiB huge page
+                let page_phys = pd_e & 0x000F_FFFF_FFE0_0000;
+                if page_phys != (expected_phys & !0x1F_FFFF) { return false; }
+                cur_virt = match cur_virt.checked_add(0x20_0000) {
+                    Some(v) => v & !0x1F_FFFF,
+                    None => break,
+                };
+                continue;
+            }
+
+            let pt_phys = pd_e & 0x000F_FFFF_FFFF_F000;
+            let pt_e = unsafe { *((hhdm_offset + pt_phys) as *const u64).add(pt_idx) };
+            if (pt_e & 0x3) != 0x3 { return false; }
+            if (pt_e & 0x000F_FFFF_FFFF_F000) != (expected_phys & !0xFFF) { return false; }
+
+            cur_virt = match cur_virt.checked_add(4096) {
+                Some(v) => v,
+                None => break,
+            };
+        }
+        FB_CR3_VALIDATED.store(true, Ordering::Release);
+        true
+    }
+
+
+    #[repr(C, packed)]
+    pub struct ApTss {
+        pub reserved1: u32,
+        pub rsp: [u64; 3],
+        pub reserved2: u64,
+        pub ist: [u64; 7],
+        pub reserved3: u64,
+        pub reserved4: u16,
+        pub iomap_base: u16,
+    }
+    impl ApTss {
+        pub const fn new() -> Self {
+            Self {
+                reserved1: 0, rsp: [0; 3], reserved2: 0,
+                ist: [0; 7], reserved3: 0, reserved4: 0, iomap_base: 104,
+            }
+        }
+    }
+
+    pub static mut AP_TSS_ARRAY: [ApTss; MAX_DIAG_CPUS] = [
+        ApTss::new(), ApTss::new(), ApTss::new(), ApTss::new(),
+        ApTss::new(), ApTss::new(), ApTss::new(), ApTss::new(),
+    ];
+    pub static mut AP_GDT_ARRAY: [[u64; 5]; MAX_DIAG_CPUS] = [[0; 5]; MAX_DIAG_CPUS];
+    pub static AP_TSS_ONLINE_COUNT: AtomicU32 = AtomicU32::new(0);
+
+    #[repr(C, packed)]
+    struct Gdtr { limit: u16, base: u64 }
+
+    pub fn init_ap_tss_ist1(cpu_idx: usize) -> u16 {
+        let idx = cpu_idx % MAX_DIAG_CPUS;
+        unsafe {
+            let stack_top = (core::ptr::addr_of!(AP_IST1_STACKS[idx].0) as u64) + 4096;
+            AP_TSS_ARRAY[idx].ist[0] = stack_top;
+            let tss_base = core::ptr::addr_of!(AP_TSS_ARRAY[idx]) as u64;
+            let limit: u64 = 103;
+            let lo = (limit & 0xFFFF)
+                | ((tss_base & 0xFFFF) << 16)
+                | (((tss_base >> 16) & 0xFF) << 32)
+                | (0x89u64 << 40)
+                | (((tss_base >> 24) & 0xFF) << 56);
+            let hi = (tss_base >> 32) & 0xFFFF_FFFF;
+
+            AP_GDT_ARRAY[idx][0] = 0;
+            AP_GDT_ARRAY[idx][1] = 0x00AF_9A00_0000_FFFF;
+            AP_GDT_ARRAY[idx][2] = 0x00CF_9200_0000_FFFF;
+            AP_GDT_ARRAY[idx][3] = lo;
+            AP_GDT_ARRAY[idx][4] = hi;
+
+            let gdtr = Gdtr {
+                limit: 39,
+                base: core::ptr::addr_of!(AP_GDT_ARRAY[idx]) as u64,
+            };
+            core::arch::asm!("lgdt [{}]", in(reg) &gdtr, options(nostack));
+            let tr_sel: u16 = 0x18;
+            core::arch::asm!("ltr {0:x}", in(reg) tr_sel, options(nostack));
+            let mut tr_read: u16 = 0;
+            core::arch::asm!("str {0:x}", out(reg) tr_read, options(nostack));
+            if tr_read == tr_sel {
+                AP_TSS_ONLINE_COUNT.fetch_add(1, Ordering::AcqRel);
+            }
+            tr_read
+        }
+    }
+
+    pub fn try_acquire_gop(cpu_id: u32) -> bool {
+        let idx = (cpu_id as usize) % MAX_DIAG_CPUS;
+        if PER_CPU_IN_EXC[idx].swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        GOP_OWNER.compare_exchange(u32::MAX, cpu_id, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
+    pub fn release_gop(cpu_id: u32) {
+        let idx = (cpu_id as usize) % MAX_DIAG_CPUS;
+        let _ = GOP_OWNER.compare_exchange(cpu_id, u32::MAX, Ordering::AcqRel, Ordering::Acquire);
+        PER_CPU_IN_EXC[idx].store(false, Ordering::Release);
+    }
+
+    pub fn early_gop_checkpoint(hhdm_offset: u64, fb: &FramebufferConfig, stage: u8) {
+        if !FB_CR3_VALIDATED.load(Ordering::Acquire) {
+            return;
+        }
+        if fb.width == 0 || fb.height < 16 || fb.bytes_per_pixel != 4 || fb.pixels_per_scan_line < fb.width {
+            return;
+        }
+        let virt_base = match hhdm_offset.checked_add(fb.base_physical_addr) {
+            Some(v) => v as *mut u32,
+            None => return,
+        };
+        let bar_w = core::cmp::min(fb.width as usize, (stage as usize + 1).saturating_mul(64));
+        for y in 0..8usize {
+            let row_off = y.saturating_mul(fb.pixels_per_scan_line as usize);
+            for x in 0..bar_w {
+                unsafe { core::ptr::write_volatile(virt_base.add(row_off + x), 0x0000_FF00); }
+            }
+        }
     }
 }

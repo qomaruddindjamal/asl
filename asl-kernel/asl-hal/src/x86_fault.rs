@@ -308,6 +308,11 @@ core::arch::global_asm!(
 
     // Vector 8: #DF (CPU hardware pushes error code 0, but software INT 8 does not push error code)
     // To ensure identical stack frame alignment:
+    isr_wrapper_invalid_opcode:
+        push 0                  // Error code (dummy)
+        push 6                  // Vector 6 (#UD)
+        jmp common_isr_stub
+
     isr_wrapper_double_fault:
         push 0                  // Error code (dummy for INT 8 / normalizer)
         push 8                  // Vector 8
@@ -489,6 +494,8 @@ pub unsafe fn init_x86_64_fault_infrastructure() {
 
     // Register Vector 0 (#DE)
     register_interrupt_handler(0, isr_wrapper_divide_error as *const () as usize, 0);
+    extern "C" { fn isr_wrapper_invalid_opcode(); }
+    register_interrupt_handler(6, isr_wrapper_invalid_opcode as *const () as usize, 0);
     // Register Vector 3 (#BP / INT3)
     register_interrupt_handler(3, isr_wrapper_breakpoint as *const () as usize, 0);
     // Register Vector 8 (#DF) dengan IST 1 (Interrupt Stack Table 1 - Dedicated Double Fault Stack)
@@ -504,4 +511,17 @@ pub unsafe fn init_x86_64_fault_infrastructure() {
     register_interrupt_handler(32, isr_wrapper_apic_timer as *const () as usize, 0);
 
     load_idt();
+}
+
+/// Install a dynamic interrupt gate into `STATIC_IDT` for vectors `0x21..=0xFE`.
+///
+/// # Safety
+/// `handler` must be a valid `iretq`-terminated interrupt trampoline address.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn set_dynamic_idt_gate(vector: u8, handler: u64) -> bool {
+    if vector < 0x21 || vector == 0xFF {
+        return false;
+    }
+    STATIC_IDT[vector as usize] = IdtEntry::new(handler as usize, 0x28, 0);
+    true
 }

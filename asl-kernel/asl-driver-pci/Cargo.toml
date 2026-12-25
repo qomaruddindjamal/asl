@@ -6,6 +6,7 @@ authors = ["ASL Core Avionics Team"]
 description = "Allocation-Free PCI / PCIe Bus Enumerator for ASL Operating System"
 
 [dependencies]
+asl-hal = { path = "../asl-hal" }
 
 [lib]
 name = "asl_driver_pci"

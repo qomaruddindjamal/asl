@@ -12,4 +12,5 @@ asl-bootloader = { path = "../asl-bootloader" }
 default = []
 dal-a = []
 identity-dma = []
+diag-df-ist1 = []
 

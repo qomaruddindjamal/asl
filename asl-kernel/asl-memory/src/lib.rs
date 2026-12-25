@@ -6,6 +6,8 @@
 
 #![no_std]
 
+pub mod mmio_map;
+
 use asl_bootloader::{AslBootHandover, MemoryRegionType};
 
 pub const PAGE_SIZE: usize = 4096;

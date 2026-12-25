@@ -31,5 +31,6 @@ members = [
     "asl-cockpit-shell",
     "asl-kernel-core-secondary",
     "asl-storage",
+    "asl-net",
 ]
 resolver = "2"

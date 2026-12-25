@@ -119,6 +119,28 @@ pub fn qm01_vtd_boot_probe(kernel_virt_base: u64, kernel_phys_base: u64) {
         }
     };
     let root = unsafe { core::slice::from_raw_parts((HHDM_OFFSET + root_phys as usize) as *const u8, 512) };
+    if let Some(madt_phys) = vtd::find_acpi_table_with(root, b"APIC", |p| unsafe { phys_slice8(p) }) {
+        let madt_hdr = unsafe { core::slice::from_raw_parts((HHDM_OFFSET + madt_phys as usize) as *const u8, 44) };
+        let len = u32::from_le_bytes([madt_hdr[4], madt_hdr[5], madt_hdr[6], madt_hdr[7]]) as usize;
+        if len >= 44 && len <= 4096 {
+            let madt = unsafe { core::slice::from_raw_parts((HHDM_OFFSET + madt_phys as usize) as *const u8, len) };
+            let sum = madt.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+            if sum == 0 {
+                early_serial_write_str("[ASL-ACPI] MADT DISCOVERED & CHECKSUM VERIFIED\n");
+            }
+        }
+    }
+    if let Some(mcfg_phys) = vtd::find_acpi_table_with(root, b"MCFG", |p| unsafe { phys_slice8(p) }) {
+        let mcfg_hdr = unsafe { core::slice::from_raw_parts((HHDM_OFFSET + mcfg_phys as usize) as *const u8, 44) };
+        let len = u32::from_le_bytes([mcfg_hdr[4], mcfg_hdr[5], mcfg_hdr[6], mcfg_hdr[7]]) as usize;
+        if len >= 44 && len <= 4096 {
+            let mcfg = unsafe { core::slice::from_raw_parts((HHDM_OFFSET + mcfg_phys as usize) as *const u8, len) };
+            let sum = mcfg.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+            if sum == 0 {
+                early_serial_write_str("[ASL-ACPI] MCFG DISCOVERED & CHECKSUM VERIFIED\n");
+            }
+        }
+    }
     let dmar_phys = match vtd::find_acpi_table_with(root, b"DMAR", |p| unsafe { phys_slice8(p) }) {
         Some(p) => p,
         None => {

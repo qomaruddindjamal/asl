@@ -7,6 +7,7 @@
 #![no_std]
 
 pub mod cache;
+pub mod interrupts;
 pub use cache::{
     BounceBufferPolicy, BounceDecision, CacheMaintenanceOps, CoherentNoopOps, IsolatedBounceBuffer,
     CACHE_LINE,

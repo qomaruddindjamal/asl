@@ -153,10 +153,101 @@ impl<'a, B: BlockDevice> Fat32FileSystem<'a, B> {
     }
 
     /// Maximum steps allowed when traversing a cluster chain to prevent DoS via cycles
+    fn encode_8_3(name: &str) -> Option<[u8; 11]> {
+        let trimmed = name.trim_start_matches('/');
+        if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+            return None;
+        }
+        let mut out = [b' '; 11];
+        let mut parts = trimmed.split('.');
+        let base = parts.next()?;
+        let ext = parts.next();
+        if parts.next().is_some() || base.is_empty() || base.len() > 8 {
+            return None;
+        }
+        if let Some(e) = ext {
+            if e.len() > 3 {
+                return None;
+            }
+            for (i, b) in e.bytes().enumerate() {
+                out[8 + i] = b.to_ascii_uppercase();
+            }
+        }
+        for (i, b) in base.bytes().enumerate() {
+            out[i] = b.to_ascii_uppercase();
+        }
+        Some(out)
+    }
+
+    fn update_root_file_size(&mut self, cluster: u32, new_size: u32) -> StorageResult<()> {
+        let mut cur_cluster = self.bpb.root_cluster;
+        let mut sector_buf = [0u8; SECTOR_SIZE];
+        let max_steps = self.max_cluster_traversal();
+        let mut steps = 0;
+        while cur_cluster < 0x0FFF_FFF8 && cur_cluster >= 2 {
+            steps += 1;
+            if steps > max_steps {
+                return Err(StorageError::CorruptedMetadata);
+            }
+            let lba_base = self.bpb.cluster_to_lba(cur_cluster)? + self.partition_start_lba;
+            for s_idx in 0..self.bpb.sectors_per_cluster {
+                let lba = lba_base + s_idx as u64;
+                self.device.read_sectors(lba, 1, &mut sector_buf)?;
+                for i in 0..16 {
+                    let off = i * 32;
+                    let first = sector_buf[off];
+                    if first == FAT32_ENTRY_LAST {
+                        return Err(StorageError::NoSuchEntry);
+                    }
+                    if first == FAT32_ENTRY_FREE || sector_buf[off + 11] == FAT32_ATTR_LFN {
+                        continue;
+                    }
+                    let hi = u16::from_le_bytes([sector_buf[off + 20], sector_buf[off + 21]]) as u32;
+                    let lo = u16::from_le_bytes([sector_buf[off + 26], sector_buf[off + 27]]) as u32;
+                    if ((hi << 16) | lo) == cluster {
+                        sector_buf[off + 28..off + 32].copy_from_slice(&new_size.to_le_bytes());
+                        self.device.write_sectors(lba, 1, &sector_buf)?;
+                        return Ok(());
+                    }
+                }
+            }
+            cur_cluster = self.read_fat_entry(cur_cluster)?;
+        }
+        Err(StorageError::NoSuchEntry)
+    }
+
     pub fn max_cluster_traversal(&self) -> usize {
         let total = self.bpb.total_data_clusters();
         // At least allow 1 step, capped at total volume data clusters
         core::cmp::max(1, total as usize)
+    }
+
+    /// Read raw 28-bit FAT entry (including 0 for free clusters)
+    pub fn read_raw_fat_entry(&mut self, cluster: u32) -> StorageResult<u32> {
+        if cluster < 2 {
+            return Err(StorageError::InvalidParameter);
+        }
+        let max_cluster = self.bpb.max_valid_cluster();
+        if max_cluster > 2 && cluster >= max_cluster {
+            return Err(StorageError::CorruptedMetadata);
+        }
+        let fat_offset = (cluster as u64)
+            .checked_mul(4)
+            .ok_or(StorageError::InvalidLba)?;
+        let fat_sector = self
+            .partition_start_lba
+            .checked_add(self.bpb.fat_start_lba)
+            .and_then(|lba| lba.checked_add(fat_offset / 512))
+            .ok_or(StorageError::InvalidLba)?;
+        let entry_offset = (fat_offset % 512) as usize;
+        let mut sector_buf = [0u8; SECTOR_SIZE];
+        self.device.read_sectors(fat_sector, 1, &mut sector_buf)?;
+        Ok(u32::from_le_bytes([
+            sector_buf[entry_offset],
+            sector_buf[entry_offset + 1],
+            sector_buf[entry_offset + 2],
+            sector_buf[entry_offset + 3],
+        ]) & 0x0FFF_FFFF)
     }
 
     /// Read next cluster in chain from FAT table
@@ -491,6 +582,13 @@ impl<'a, B: BlockDevice> FileSystem for Fat32FileSystem<'a, B> {
             }
         }
 
+        if written_bytes > 0 {
+            let new_size = (offset as u64).saturating_add(written_bytes as u64);
+            if new_size > node.size_bytes && new_size <= u32::MAX as u64 {
+                let _ = self.update_root_file_size(node.inode as u32, new_size as u32);
+            }
+        }
+
         Ok(written_bytes)
     }
 
@@ -586,9 +684,72 @@ impl<'a, B: BlockDevice> FileSystem for Fat32FileSystem<'a, B> {
     }
 
     fn create_file(&mut self, parent: &VfsNode, name: &str) -> VfsResult<VfsNode> {
-        let _ = (parent, name);
-        // Bounded stub: Writing brand-new FAT allocations requires free-cluster scanning
-        Err(VfsError::Storage(StorageError::UnsupportedFeature))
+        if parent.node_type != VfsNodeType::Directory {
+            return Err(VfsError::NotADirectory);
+        }
+        let short_name = Self::encode_8_3(name).ok_or(VfsError::InvalidPath)?;
+        if self.lookup(name).is_ok() {
+            return Err(VfsError::AlreadyExists);
+        }
+
+        // Scan FAT for first free cluster (0)
+        let max_c = self.bpb.max_valid_cluster().min(4096);
+        let mut free_cluster = 0u32;
+        for c in 2..=max_c {
+            let val = self.read_raw_fat_entry(c).map_err(VfsError::Storage)?;
+            if val == 0 {
+                free_cluster = c;
+                break;
+            }
+        }
+        if free_cluster < 2 {
+            return Err(VfsError::Storage(StorageError::InvalidParameter));
+        }
+
+        self.write_fat_entry(free_cluster, 0x0FFF_FFFF)
+            .map_err(VfsError::Storage)?;
+
+        // Find free slot in parent directory
+        let mut cur_cluster = parent.inode as u32;
+        let mut sector_buf = [0u8; SECTOR_SIZE];
+        let max_steps = self.max_cluster_traversal();
+        let mut steps = 0;
+
+        while cur_cluster < 0x0FFF_FFF8 && cur_cluster >= 2 {
+            steps += 1;
+            if steps > max_steps {
+                return Err(VfsError::Storage(StorageError::CorruptedMetadata));
+            }
+            let lba_base = self.bpb.cluster_to_lba(cur_cluster).map_err(VfsError::Storage)?
+                + self.partition_start_lba;
+            for s_idx in 0..self.bpb.sectors_per_cluster {
+                let lba = lba_base + s_idx as u64;
+                self.device.read_sectors(lba, 1, &mut sector_buf).map_err(VfsError::Storage)?;
+                for i in 0..16 {
+                    let off = i * 32;
+                    let first = sector_buf[off];
+                    if first == FAT32_ENTRY_LAST || first == FAT32_ENTRY_FREE {
+                        let mut entry = [0u8; 32];
+                        entry[0..11].copy_from_slice(&short_name);
+                        entry[11] = FAT32_ATTR_ARCHIVE;
+                        let hi = ((free_cluster >> 16) as u16).to_le_bytes();
+                        let lo = ((free_cluster & 0xFFFF) as u16).to_le_bytes();
+                        entry[20..22].copy_from_slice(&hi);
+                        entry[26..28].copy_from_slice(&lo);
+                        sector_buf[off..off + 32].copy_from_slice(&entry);
+                        self.device.write_sectors(lba, 1, &sector_buf).map_err(VfsError::Storage)?;
+                        return Ok(VfsNode {
+                            node_type: VfsNodeType::File,
+                            size_bytes: 0,
+                            inode: free_cluster as u64,
+                        });
+                    }
+                }
+            }
+            cur_cluster = self.read_fat_entry(cur_cluster).map_err(VfsError::Storage)?;
+        }
+
+        Err(VfsError::Storage(StorageError::NoSpaceLeft))
     }
 
     fn create_dir(&mut self, parent: &VfsNode, name: &str) -> VfsResult<VfsNode> {

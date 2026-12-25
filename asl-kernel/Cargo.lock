@@ -50,6 +50,9 @@ dependencies = [
 [[package]]
 name = "asl-driver-pci"
 version = "0.1.0"
+dependencies = [
+ "asl-hal",
+]
 
 [[package]]
 name = "asl-driver-ps2-keyboard"
@@ -104,6 +107,7 @@ dependencies = [
  "asl-hal",
  "asl-kernel-core-secondary",
  "asl-memory",
+ "asl-net",
  "asl-sched",
  "asl-security-vault",
  "asl-storage",
@@ -151,6 +155,10 @@ version = "0.1.0"
 dependencies = [
  "asl-hal",
 ]
+
+[[package]]
+name = "asl-net"
+version = "0.1.0"
 
 [[package]]
 name = "asl-olt-carrier"

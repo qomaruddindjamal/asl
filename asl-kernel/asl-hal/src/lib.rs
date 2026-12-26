@@ -153,3 +153,25 @@ pub fn read_ia32_therm_status() -> Option<u64> {
 pub fn read_ia32_therm_status() -> Option<u64> {
     None
 }
+
+
+pub fn parse_ia32_therm_status_c(msr_val: u64, tj_max_c: u32) -> Option<u32> {
+    let reading_valid = ((msr_val >> 31) & 1) != 0;
+    if !reading_valid {
+        return None;
+    }
+    let digital_readout = ((msr_val >> 16) & 0x7F) as u32;
+    Some(tj_max_c.saturating_sub(digital_readout))
+}
+
+#[cfg(test)]
+mod therm_parse_tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_ia32_therm_status_c() {
+        assert_eq!(parse_ia32_therm_status_c(0, 100), None);
+        let valid_msr = (1u64 << 31) | (35u64 << 16);
+        assert_eq!(parse_ia32_therm_status_c(valid_msr, 100), Some(65));
+    }
+}

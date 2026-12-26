@@ -60,6 +60,7 @@ pub struct VirtioBlkDevice {
     pub common_cfg_base: u64,
     pub total_sectors: u64,
     pub status: u8,
+    pub batch_queue: IoBatchQueue<16>,
 }
 
 impl VirtioBlkDevice {
@@ -68,7 +69,13 @@ impl VirtioBlkDevice {
             common_cfg_base,
             total_sectors,
             status: 0,
+            batch_queue: IoBatchQueue::new(),
         }
+    }
+
+    pub fn submit_batched(&mut self, sector: u64, count: u32, now_tick: u64) -> usize {
+        let _ = self.batch_queue.push_req(sector, count, now_tick.saturating_add(10));
+        if self.batch_queue.should_kick(now_tick) { self.batch_queue.drain_count() } else { 0 }
     }
 
     pub fn init_modern(&mut self) -> bool {

@@ -636,6 +636,16 @@ impl KernelTaskManager {
     }
 
     /// Mendaftarkan task baru
+    /// Register the currently executing kernel boot context as task slot 0 (`Running`).
+    pub fn register_boot_task(&mut self) {
+        if self.task_count == 0 {
+            self.tasks[0].id = 0;
+            self.tasks[0].state = TaskState::Running;
+            self.current_task_idx = 0;
+            self.task_count = 1;
+        }
+    }
+
     pub fn spawn_task(&mut self, entry_point: usize) -> Result<TaskId, &'static str> {
         if self.task_count >= MAX_KERNEL_TASKS {
             return Err("ERR_TASK_LIMIT_EXCEEDED");
@@ -810,11 +820,20 @@ pub static mut GLOBAL_TASK_MANAGER: KernelTaskManager = KernelTaskManager::new()
 
 /// Dispatcher Preemptive Tick di tingkat C-ABI: Dipanggil langsung oleh ISR wrapper APIC
 #[no_mangle]
+pub static SCHEDULER_TICK_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static SCHEDULER_CONTEXT_SWITCH_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 pub extern "C" fn asl_preemptive_schedule_tick(current_rsp: u64) -> u64 {
-    unsafe {
+    advance_monotonic_tick();
+    SCHEDULER_TICK_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let next_rsp = unsafe {
         let mgr = core::ptr::addr_of_mut!(GLOBAL_TASK_MANAGER);
         (*mgr).on_timer_tick(current_rsp)
+    };
+    if next_rsp != current_rsp {
+        SCHEDULER_CONTEXT_SWITCH_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
+    next_rsp
 }
 
 // =========================================================================
@@ -1066,3 +1085,357 @@ mod tests {
     }
 }
 
+
+
+// ---------------------------------------------------------------------------
+// Phase 2.8: Kernel Timer Infrastructure (Monotonic Tick + Fixed Timer Table)
+// ---------------------------------------------------------------------------
+
+static MONOTONIC_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Returns the current monotonic kernel tick count.
+#[inline]
+pub fn monotonic_ticks() -> u64 {
+    MONOTONIC_TICKS.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// Advances the monotonic kernel tick counter by 1 and returns the new value.
+/// Safe to call from the APIC timer interrupt path (`asl_preemptive_schedule_tick`).
+#[inline]
+pub fn advance_monotonic_tick() -> u64 {
+    MONOTONIC_TICKS.fetch_add(1, core::sync::atomic::Ordering::AcqRel).wrapping_add(1)
+}
+
+/// Generation-tagged handle for a registered kernel timer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimerHandle {
+    pub slot: usize,
+    pub generation: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TimerSlot {
+    active: bool,
+    generation: u32,
+    owner_id: u64,
+    deadline_tick: u64,
+}
+
+impl TimerSlot {
+    const fn empty() -> Self {
+        Self {
+            active: false,
+            generation: 0,
+            owner_id: 0,
+            deadline_tick: 0,
+        }
+    }
+}
+
+/// Returns `true` if `now` has reached or passed `deadline` using wrapping-safe
+/// half-range modular arithmetic.
+#[inline]
+pub const fn deadline_reached(now: u64, deadline: u64) -> bool {
+    now.wrapping_sub(deadline) < (u64::MAX / 2)
+}
+
+/// Fixed-capacity `#![no_std]` kernel timer table with generation-tagged handles
+/// and zero heap allocation.
+pub struct KernelTimerTable<const N: usize> {
+    slots: [TimerSlot; N],
+    active_count: usize,
+}
+
+impl<const N: usize> KernelTimerTable<N> {
+    pub const fn new() -> Self {
+        Self {
+            slots: [TimerSlot::empty(); N],
+            active_count: 0,
+        }
+    }
+
+    pub const fn capacity(&self) -> usize {
+        N
+    }
+
+    pub const fn active_count(&self) -> usize {
+        self.active_count
+    }
+
+    /// Registers a new timer for `owner_id` expiring at `deadline_tick`.
+    /// Returns `None` if the table is at capacity.
+    pub fn register(&mut self, owner_id: u64, deadline_tick: u64) -> Option<TimerHandle> {
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            if !slot.active {
+                slot.active = true;
+                slot.generation = slot.generation.wrapping_add(1);
+                slot.owner_id = owner_id;
+                slot.deadline_tick = deadline_tick;
+                self.active_count += 1;
+                return Some(TimerHandle {
+                    slot: idx,
+                    generation: slot.generation,
+                });
+            }
+        }
+        None
+    }
+
+    /// Cancels a timer identified by `handle`. Returns `true` if cancelled,
+    /// or `false` if the handle is invalid, stale, or already expired/cancelled.
+    pub fn cancel(&mut self, handle: TimerHandle) -> bool {
+        if handle.slot >= N {
+            return false;
+        }
+        let slot = &mut self.slots[handle.slot];
+        if slot.active && slot.generation == handle.generation {
+            slot.active = false;
+            self.active_count -= 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Reschedules an active timer to `new_deadline_tick`. Returns `false` if
+    /// the handle is invalid, stale, or inactive.
+    pub fn reschedule(&mut self, handle: TimerHandle, new_deadline_tick: u64) -> bool {
+        if handle.slot >= N {
+            return false;
+        }
+        let slot = &mut self.slots[handle.slot];
+        if slot.active && slot.generation == handle.generation {
+            slot.deadline_tick = new_deadline_tick;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Cancels all active timers belonging to `owner_id` (e.g., on connection teardown).
+    /// Returns the number of timers cancelled.
+    pub fn cancel_owner(&mut self, owner_id: u64) -> usize {
+        let mut cancelled = 0;
+        for slot in self.slots.iter_mut() {
+            if slot.active && slot.owner_id == owner_id {
+                slot.active = false;
+                self.active_count -= 1;
+                cancelled += 1;
+            }
+        }
+        cancelled
+    }
+
+    /// Polls for expired timers at `now_tick`, deactivating each expired slot
+    /// and returning `(handle, owner_id)` for the first expired timer found,
+    /// or `None` if no active timers have reached their deadline.
+    pub fn poll_expired(&mut self, now_tick: u64) -> Option<(TimerHandle, u64)> {
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            if slot.active && deadline_reached(now_tick, slot.deadline_tick) {
+                slot.active = false;
+                self.active_count -= 1;
+                return Some((
+                    TimerHandle {
+                        slot: idx,
+                        generation: slot.generation,
+                    },
+                    slot.owner_id,
+                ));
+            }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod timer_tests {
+    use super::*;
+
+    #[test]
+    fn test_monotonic_tick_advance() {
+        let before = monotonic_ticks();
+        let after = advance_monotonic_tick();
+        assert_eq!(after, before.wrapping_add(1));
+        assert_eq!(monotonic_ticks(), after);
+    }
+
+    #[test]
+    fn test_timer_register_and_expire() {
+        let mut table: KernelTimerTable<4> = KernelTimerTable::new();
+        let h1 = table.register(101, 50).expect("register h1");
+        assert_eq!(table.active_count(), 1);
+        assert!(table.poll_expired(49).is_none());
+        let expired = table.poll_expired(50).expect("h1 should expire at 50");
+        assert_eq!(expired, (h1, 101));
+        assert_eq!(table.active_count(), 0);
+        // Duplicate poll must not fire again
+        assert!(table.poll_expired(51).is_none());
+    }
+
+    #[test]
+    fn test_timer_cancel_and_stale_handle() {
+        let mut table: KernelTimerTable<2> = KernelTimerTable::new();
+        let h1 = table.register(1, 10).unwrap();
+        assert!(table.cancel(h1));
+        assert!(!table.cancel(h1)); // already cancelled
+        assert_eq!(table.active_count(), 0);
+
+        let h2 = table.register(2, 20).unwrap();
+        assert_eq!(h2.slot, h1.slot);
+        assert_ne!(h2.generation, h1.generation);
+        // Stale handle h1 must not cancel h2
+        assert!(!table.cancel(h1));
+        assert_eq!(table.active_count(), 1);
+    }
+
+    #[test]
+    fn test_timer_reschedule_and_capacity() {
+        let mut table: KernelTimerTable<2> = KernelTimerTable::new();
+        let h1 = table.register(10, 100).unwrap();
+        let _h2 = table.register(20, 200).unwrap();
+        assert!(table.register(30, 300).is_none()); // full
+
+        assert!(table.reschedule(h1, 250));
+        assert!(table.poll_expired(100).is_none());
+        let (exp, owner) = table.poll_expired(200).unwrap();
+        assert_eq!(owner, 20);
+        assert_ne!(exp, h1);
+        let (exp2, owner2) = table.poll_expired(250).unwrap();
+        assert_eq!(exp2, h1);
+        assert_eq!(owner2, 10);
+    }
+
+    #[test]
+    fn test_timer_wraparound_and_owner_teardown() {
+        let mut table: KernelTimerTable<4> = KernelTimerTable::new();
+        let near_max = u64::MAX - 5;
+        let wrapped_deadline = near_max.wrapping_add(10); // 4
+        let h1 = table.register(77, wrapped_deadline).unwrap();
+        assert!(table.poll_expired(near_max).is_none());
+        assert!(table.poll_expired(u64::MAX).is_none());
+        assert!(table.poll_expired(3).is_none());
+        let (exp, owner) = table.poll_expired(4).unwrap();
+        assert_eq!((exp, owner), (h1, 77));
+
+        table.register(88, 1000).unwrap();
+        table.register(88, 2000).unwrap();
+        table.register(99, 3000).unwrap();
+        assert_eq!(table.cancel_owner(88), 2);
+        assert_eq!(table.active_count(), 1);
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Phase 2.9: Global Synchronized Kernel Timer Table Runtime API
+// ---------------------------------------------------------------------------
+
+static TIMER_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static mut GLOBAL_KERNEL_TIMERS: KernelTimerTable<64> = KernelTimerTable::new();
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+#[inline]
+unsafe fn irq_save_disable() -> bool {
+    let rflags: u64;
+    core::arch::asm!("pushfq; pop {}", out(reg) rflags, options(nomem, preserves_flags));
+    let was_enabled = (rflags & 0x200) != 0;
+    if was_enabled {
+        core::arch::asm!("cli", options(nomem, nostack));
+    }
+    was_enabled
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+#[inline]
+unsafe fn irq_restore(was_enabled: bool) {
+    if was_enabled {
+        core::arch::asm!("sti", options(nomem, nostack));
+    }
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+#[inline]
+unsafe fn irq_save_disable() -> bool {
+    false
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+#[inline]
+unsafe fn irq_restore(_was_enabled: bool) {}
+
+#[inline]
+fn with_kernel_timers<R>(f: impl FnOnce(&mut KernelTimerTable<64>) -> R) -> R {
+    let was_enabled = unsafe { irq_save_disable() };
+    while TIMER_LOCK
+        .compare_exchange_weak(
+            false,
+            true,
+            core::sync::atomic::Ordering::Acquire,
+            core::sync::atomic::Ordering::Relaxed,
+        )
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+    let res = unsafe {
+        let ptr = core::ptr::addr_of_mut!(GLOBAL_KERNEL_TIMERS);
+        f(&mut *ptr)
+    };
+    TIMER_LOCK.store(false, core::sync::atomic::Ordering::Release);
+    unsafe { irq_restore(was_enabled) };
+    res
+}
+
+/// Registers a kernel timer in the global synchronized timer table.
+pub fn register_kernel_timer(owner_id: u64, deadline_tick: u64) -> Option<TimerHandle> {
+    with_kernel_timers(|t| t.register(owner_id, deadline_tick))
+}
+
+/// Cancels a kernel timer by handle in the global synchronized timer table.
+pub fn cancel_kernel_timer(handle: TimerHandle) -> bool {
+    with_kernel_timers(|t| t.cancel(handle))
+}
+
+/// Reschedules an active kernel timer in the global synchronized timer table.
+pub fn reschedule_kernel_timer(handle: TimerHandle, new_deadline_tick: u64) -> bool {
+    with_kernel_timers(|t| t.reschedule(handle, new_deadline_tick))
+}
+
+/// Cancels all active timers belonging to `owner_id` in the global timer table.
+pub fn cancel_owner_timers(owner_id: u64) -> usize {
+    with_kernel_timers(|t| t.cancel_owner(owner_id))
+}
+
+/// Polls for one expired timer using `monotonic_ticks()` in a safe non-ISR context.
+pub fn poll_kernel_timer_expired() -> Option<(TimerHandle, u64)> {
+    let now = monotonic_ticks();
+    with_kernel_timers(|t| t.poll_expired(now))
+}
+
+
+#[cfg(test)]
+mod dispatch_closure_tests {
+    use super::*;
+
+    extern "C" fn dummy_net_task() -> ! {
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+
+    #[test]
+    fn test_spawn_task_and_preemptive_dispatch() {
+        let mut mgr = KernelTaskManager::new();
+        let _boot = mgr.spawn_task(0x1000).unwrap();
+        let net_id = mgr.spawn_task(dummy_net_task as *const () as usize).unwrap();
+        assert_eq!(net_id, 2);
+        mgr.preemptive_enabled = true;
+        mgr.quantum_ticks = 1;
+
+        let next_rsp = mgr.on_timer_tick(0xDEAD_0000);
+        assert_ne!(next_rsp, 0xDEAD_0000);
+        assert_eq!(mgr.current_task_idx, 1);
+        assert_eq!(mgr.tasks[1].state, TaskState::Running);
+        assert_eq!(mgr.tasks[1].dispatch_count, 1);
+    }
+}

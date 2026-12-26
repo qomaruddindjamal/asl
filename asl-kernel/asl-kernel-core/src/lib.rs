@@ -2806,6 +2806,8 @@ pub unsafe extern "C" fn _asl_kernel_entry(handover_ptr: *const AslBootHandover)
                                                 core::arch::asm!("out dx, ax", in("dx") port + 0x0E, in("ax") 1u16, options(nomem, nostack));
                                                 core::arch::asm!("out dx, ax", in("dx") port + 0x16, in("ax") 0u16, options(nomem, nostack));
                                                 early_serial_write_str("[ASL-MSIX] DEVICE EVENT GENERATED (Queue 1 Notify)\n");
+                                                let saved_rflags: u64;
+                                                core::arch::asm!("pushfq", "pop {}", out(reg) saved_rflags, options(nomem, preserves_flags));
                                                 core::arch::asm!("sti", options(nomem, nostack));
                                                 core::arch::asm!("out dx, ax", in("dx") port + 0x10, in("ax") 1u16, options(nomem, nostack));
                                                 for _ in 0..1_000_000 {
@@ -2814,7 +2816,9 @@ pub unsafe extern "C" fn _asl_kernel_entry(handover_ptr: *const AslBootHandover)
                                                     }
                                                     core::hint::spin_loop();
                                                 }
-                                                core::arch::asm!("cli", options(nomem, nostack));
+                                                if (saved_rflags & (1 << 9)) == 0 {
+                                                    core::arch::asm!("cli", options(nomem, nostack));
+                                                }
                                             }
                                         }
                                         if MSIX_IRQ_FIRED.load(Ordering::SeqCst) {
@@ -2906,12 +2910,189 @@ pub unsafe extern "C" fn _asl_kernel_entry(handover_ptr: *const AslBootHandover)
             hv.kernel_virtual_base,
             hv.kernel_physical_base,
         );
+        let net_ready = virtio_net_boot::virtio_net_is_ready();
+        if net_runtime::init_net_runtime(net_ready) && net_ready {
+            let _ = net_runtime::configure_static_ipv4([10, 0, 2, 15], 24, Some([10, 0, 2, 2]));
+            let spawn_res = unsafe {
+                let mgr = core::ptr::addr_of_mut!(asl_sched::GLOBAL_TASK_MANAGER);
+                (*mgr).register_boot_task();
+                (*mgr).spawn_task(net_runtime::net_runtime_task_entry as *const () as usize)
+            };
+            if spawn_res.is_ok() {
+                net_runtime::NETWORK_TASK_SPAWN_SUCCESS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                asl_hal::set_preemptive_scheduler_hook(asl_sched::asl_preemptive_schedule_tick);
+                unsafe {
+                    let mgr = core::ptr::addr_of_mut!(asl_sched::GLOBAL_TASK_MANAGER);
+                    (*mgr).preemptive_enabled = true;
+                }
+            }
+            let read_rflags_if = || -> u64 {
+                let rflags: u64;
+                unsafe { core::arch::asm!("pushfq", "pop {}", out(reg) rflags, options(nomem, preserves_flags)); }
+                if (rflags & (1 << 9)) != 0 { 1 } else { 0 }
+            };
+            let emit_sched_obs = |tag: &[u8], if_bit: u64| {
+                let bp = net_runtime::BOOT_PROBE_POLL_COUNT.load(core::sync::atomic::Ordering::Acquire);
+                let rp = net_runtime::RUNTIME_TASK_POLL_COUNT.load(core::sync::atomic::Ordering::Acquire);
+                let apic_irq = asl_hal::APIC_INTERRUPT_COUNT.load(core::sync::atomic::Ordering::Acquire);
+                let eoi = asl_hal::EOI_WRITE_COUNT.load(core::sync::atomic::Ordering::Acquire);
+                let ticks = asl_sched::SCHEDULER_TICK_COUNT.load(core::sync::atomic::Ordering::Acquire);
+                let sw = asl_sched::SCHEDULER_CONTEXT_SWITCH_COUNT.load(core::sync::atomic::Ordering::Acquire);
+                let sp = net_runtime::NETWORK_TASK_SPAWN_SUCCESS.load(core::sync::atomic::Ordering::Acquire);
+                let en = net_runtime::NETWORK_TASK_ENTRY_COUNT.load(core::sync::atomic::Ordering::Acquire);
+                let mut ob = [0u8; 200];
+                let mut op = 0usize;
+                let ps = |b: &mut [u8], pos: &mut usize, t: &[u8]| { for &c in t { if *pos < b.len() { b[*pos] = c; *pos += 1; } } };
+                let pu = |b: &mut [u8], pos: &mut usize, mut v: u64| {
+                    if v == 0 { if *pos < b.len() { b[*pos] = b'0'; *pos += 1; } return; }
+                    let mut tmp = [0u8; 20]; let mut n = 0usize;
+                    while v > 0 { tmp[n] = b'0' + (v % 10) as u8; v /= 10; n += 1; }
+                    while n > 0 { n -= 1; if *pos < b.len() { b[*pos] = tmp[n]; *pos += 1; } }
+                };
+                ps(&mut ob, &mut op, b"[SCHED-OBS] "); ps(&mut ob, &mut op, tag);
+                ps(&mut ob, &mut op, b" if="); pu(&mut ob, &mut op, if_bit);
+                ps(&mut ob, &mut op, b" apic_irq="); pu(&mut ob, &mut op, apic_irq);
+                ps(&mut ob, &mut op, b" eoi="); pu(&mut ob, &mut op, eoi);
+                ps(&mut ob, &mut op, b" ticks="); pu(&mut ob, &mut op, ticks);
+                ps(&mut ob, &mut op, b" switches="); pu(&mut ob, &mut op, sw);
+                ps(&mut ob, &mut op, b" spawn="); pu(&mut ob, &mut op, sp);
+                ps(&mut ob, &mut op, b" entry="); pu(&mut ob, &mut op, en);
+                ps(&mut ob, &mut op, b" boot_polls="); pu(&mut ob, &mut op, bp);
+                ps(&mut ob, &mut op, b" rt_polls="); pu(&mut ob, &mut op, rp); ps(&mut ob, &mut op, b"\n");
+                if let Ok(line) = core::str::from_utf8(&ob[..op]) { early_serial_write_str(line); }
+            };
+            let obs_rflags: u64;
+            unsafe {
+                core::arch::asm!("pushfq", "pop {0}", out(reg) obs_rflags, options(nomem, preserves_flags));
+                core::arch::asm!("sti", options(nomem, nostack));
+            }
+            emit_sched_obs(b"PRE_WAIT", read_rflags_if());
+            for _ in 0..64 {
+                let _ = net_runtime::poll_once(8);
+                net_runtime::BOOT_PROBE_POLL_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                for _ in 0..100_000 {
+                    core::hint::spin_loop();
+                }
+            }
+            emit_sched_obs(b"POST_WAIT", read_rflags_if());
+            if (obs_rflags & (1 << 9)) == 0 {
+                unsafe { core::arch::asm!("cli", options(nomem, nostack)); }
+            }
+            let (polls, _att, syns) = net_runtime::stats();
+            let ticks = asl_sched::SCHEDULER_TICK_COUNT.load(core::sync::atomic::Ordering::Acquire);
+            let ctx_sw = asl_sched::SCHEDULER_CONTEXT_SWITCH_COUNT.load(core::sync::atomic::Ordering::Acquire);
+            let spawns = net_runtime::NETWORK_TASK_SPAWN_SUCCESS.load(core::sync::atomic::Ordering::Acquire);
+            let entries = net_runtime::NETWORK_TASK_ENTRY_COUNT.load(core::sync::atomic::Ordering::Acquire);
+            {
+                let mut buf = [0u8; 160];
+                let mut pos = 0usize;
+                let push_str = |b: &mut [u8], p: &mut usize, s: &[u8]| {
+                    for &ch in s {
+                        if *p < b.len() { b[*p] = ch; *p += 1; }
+                    }
+                };
+                let push_u64 = |b: &mut [u8], p: &mut usize, mut v: u64| {
+                    if v == 0 {
+                        if *p < b.len() { b[*p] = b'0'; *p += 1; }
+                        return;
+                    }
+                    let mut tmp = [0u8; 20];
+                    let mut n = 0usize;
+                    while v > 0 { tmp[n] = b'0' + (v % 10) as u8; v /= 10; n += 1; }
+                    while n > 0 { n -= 1; if *p < b.len() { b[*p] = tmp[n]; *p += 1; } }
+                };
+                push_str(&mut buf, &mut pos, b"[SCHED-OBS] SNAPSHOT_EMITTED ticks=");
+                push_u64(&mut buf, &mut pos, ticks);
+                push_str(&mut buf, &mut pos, b" switches=");
+                push_u64(&mut buf, &mut pos, ctx_sw);
+                push_str(&mut buf, &mut pos, b" spawn=");
+                push_u64(&mut buf, &mut pos, spawns);
+                push_str(&mut buf, &mut pos, b" entry=");
+                push_u64(&mut buf, &mut pos, entries);
+                push_str(&mut buf, &mut pos, b" polls=");
+                push_u64(&mut buf, &mut pos, polls);
+                push_str(&mut buf, &mut pos, b"\n");
+                if let Ok(s) = core::str::from_utf8(&buf[..pos]) {
+                    early_serial_write_str(s);
+                }
+            }
+            if polls > 0 && syns > 0 {
+                early_serial_write_str("[NET] POLL_ONCE_ACTIVE SYN_TX_SUBMITTED=1\n");
+            } else if polls > 0 {
+                early_serial_write_str("[NET] POLL_ONCE_ACTIVE SYN_TX_SUBMITTED=0\n");
+            }
+        }
         virtio_modern_msix::run_modern_virtio_msix_test(
             &pci_transport,
             &pci_devices[..pci_count],
             hv.kernel_virtual_base,
             hv.kernel_physical_base,
         );
+        let net_ready = virtio_net_boot::virtio_net_is_ready();
+        if net_runtime::init_net_runtime(net_ready) && net_ready {
+            let _ = net_runtime::configure_static_ipv4([10, 0, 2, 15], 24, Some([10, 0, 2, 2]));
+            let spawn_res = unsafe {
+                let mgr = core::ptr::addr_of_mut!(asl_sched::GLOBAL_TASK_MANAGER);
+                (*mgr).spawn_task(net_runtime::net_runtime_task_entry as *const () as usize)
+            };
+            if spawn_res.is_ok() {
+                net_runtime::NETWORK_TASK_SPAWN_SUCCESS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                asl_hal::set_preemptive_scheduler_hook(asl_sched::asl_preemptive_schedule_tick);
+                unsafe {
+                    let mgr = core::ptr::addr_of_mut!(asl_sched::GLOBAL_TASK_MANAGER);
+                    (*mgr).preemptive_enabled = true;
+                }
+            }
+            for _ in 0..64 {
+                let _ = net_runtime::poll_once(8);
+                for _ in 0..10_000 {
+                    core::hint::spin_loop();
+                }
+            }
+            let (polls, _att, syns) = net_runtime::stats();
+            let ticks = asl_sched::SCHEDULER_TICK_COUNT.load(core::sync::atomic::Ordering::Acquire);
+            let ctx_sw = asl_sched::SCHEDULER_CONTEXT_SWITCH_COUNT.load(core::sync::atomic::Ordering::Acquire);
+            let spawns = net_runtime::NETWORK_TASK_SPAWN_SUCCESS.load(core::sync::atomic::Ordering::Acquire);
+            let entries = net_runtime::NETWORK_TASK_ENTRY_COUNT.load(core::sync::atomic::Ordering::Acquire);
+            {
+                let mut buf = [0u8; 160];
+                let mut pos = 0usize;
+                let push_str = |b: &mut [u8], p: &mut usize, s: &[u8]| {
+                    for &ch in s {
+                        if *p < b.len() { b[*p] = ch; *p += 1; }
+                    }
+                };
+                let push_u64 = |b: &mut [u8], p: &mut usize, mut v: u64| {
+                    if v == 0 {
+                        if *p < b.len() { b[*p] = b'0'; *p += 1; }
+                        return;
+                    }
+                    let mut tmp = [0u8; 20];
+                    let mut n = 0usize;
+                    while v > 0 { tmp[n] = b'0' + (v % 10) as u8; v /= 10; n += 1; }
+                    while n > 0 { n -= 1; if *p < b.len() { b[*p] = tmp[n]; *p += 1; } }
+                };
+                push_str(&mut buf, &mut pos, b"[SCHED-OBS] SNAPSHOT_EMITTED ticks=");
+                push_u64(&mut buf, &mut pos, ticks);
+                push_str(&mut buf, &mut pos, b" switches=");
+                push_u64(&mut buf, &mut pos, ctx_sw);
+                push_str(&mut buf, &mut pos, b" spawn=");
+                push_u64(&mut buf, &mut pos, spawns);
+                push_str(&mut buf, &mut pos, b" entry=");
+                push_u64(&mut buf, &mut pos, entries);
+                push_str(&mut buf, &mut pos, b" polls=");
+                push_u64(&mut buf, &mut pos, polls);
+                push_str(&mut buf, &mut pos, b"\n");
+                if let Ok(s) = core::str::from_utf8(&buf[..pos]) {
+                    early_serial_write_str(s);
+                }
+            }
+            if polls > 0 && syns > 0 {
+                early_serial_write_str("[NET] POLL_ONCE_ACTIVE SYN_TX_SUBMITTED=1\n");
+            } else if polls > 0 {
+                early_serial_write_str("[NET] POLL_ONCE_ACTIVE SYN_TX_SUBMITTED=0\n");
+            }
+        }
 
         // Phase 6: VFS & RamFS QEMU Runtime Verification
         {
@@ -3042,7 +3223,7 @@ pub unsafe extern "C" fn _asl_kernel_entry(handover_ptr: *const AslBootHandover)
                                                 return Err(asl_storage::block::StorageError::IoError);
                                             }
                                             unsafe {
-                                                buf[i * 512..(i + 1) * 512].copy_from_slice(&BLK_DMA.data);
+                                                buf[i * 512..(i + 1) * 512].copy_from_slice(&*(&raw const BLK_DMA.data));
                                             }
                                         }
                                         Ok(())
@@ -3053,7 +3234,7 @@ pub unsafe extern "C" fn _asl_kernel_entry(handover_ptr: *const AslBootHandover)
                                         }
                                         for i in 0..(sectors as usize) {
                                             unsafe {
-                                                BLK_DMA.data.copy_from_slice(&buf[i * 512..(i + 1) * 512]);
+                                                (*(&raw mut BLK_DMA.data)).copy_from_slice(&buf[i * 512..(i + 1) * 512]);
                                             }
                                             let slot = self.next_slot;
                                             self.next_slot = self.next_slot.wrapping_add(1);
@@ -5572,6 +5753,450 @@ pub mod gop_diag {
             for x in 0..bar_w {
                 unsafe { core::ptr::write_volatile(virt_base.add(row_off + x), 0x0000_FF00); }
             }
+        }
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Phase 2.9.3: Minimal Persistent Network Runtime (Non-ISR Timer Polling)
+// ---------------------------------------------------------------------------
+
+pub mod net_runtime {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use asl_net::tcp::TcpConnectionTable;
+
+    static NET_RUNTIME_INIT: AtomicBool = AtomicBool::new(false);
+    static NET_RUNTIME_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static TCP_TABLE_LOCK: AtomicBool = AtomicBool::new(false);
+    static mut GLOBAL_TCP_CONNS: TcpConnectionTable<16> = TcpConnectionTable::new();
+    static mut GLOBAL_ARP_CACHE: asl_net::arp::ArpCache = asl_net::arp::ArpCache::new();
+    static mut PENDING_ARP: asl_net::arp::PendingArpTable<16> = asl_net::arp::PendingArpTable::new();
+    static mut LOCAL_IPV4_CFG: Option<([u8; 4], u8, Option<[u8; 4]>)> = None;
+
+    #[inline]
+    fn subnet_mask(prefix_len: u8) -> u32 {
+        if prefix_len == 0 { 0 } else { u32::MAX << (32 - prefix_len) }
+    }
+
+    /// Configures static IPv4 for the primary interface without hardcoded defaults.
+    pub fn configure_static_ipv4(
+        ip: [u8; 4],
+        prefix_len: u8,
+        gateway: Option<[u8; 4]>,
+    ) -> Result<(), &'static str> {
+        if prefix_len == 0 || prefix_len > 32 {
+            return Err("invalid prefix");
+        }
+        if ip == [0, 0, 0, 0] || ip == [255, 255, 255, 255] || ip[0] == 127 {
+            return Err("invalid unicast ip");
+        }
+        let mask = subnet_mask(prefix_len);
+        if let Some(gw) = gateway {
+            if gw == [0, 0, 0, 0] || gw == [255, 255, 255, 255] {
+                return Err("invalid gateway");
+            }
+            if (u32::from_be_bytes(ip) & mask) != (u32::from_be_bytes(gw) & mask) {
+                return Err("gateway outside subnet");
+            }
+        }
+        with_tcp_conns(|_| unsafe {
+            let cfg = core::ptr::addr_of_mut!(LOCAL_IPV4_CFG);
+            *cfg = Some((ip, prefix_len, gateway));
+        });
+        Ok(())
+    }
+
+    /// Resolves next-hop IPv4 (on-link `dst_ip` or configured `gateway`).
+    pub fn next_hop_ip(dst_ip: [u8; 4]) -> Option<[u8; 4]> {
+        let cfg = unsafe { *core::ptr::addr_of!(LOCAL_IPV4_CFG) }?;
+        let mask = subnet_mask(cfg.1);
+        if (u32::from_be_bytes(cfg.0) & mask) == (u32::from_be_bytes(dst_ip) & mask) {
+            Some(dst_ip)
+        } else {
+            cfg.2
+        }
+    }
+
+    #[inline]
+    pub fn with_tcp_conns<R>(f: impl FnOnce(&mut TcpConnectionTable<16>) -> R) -> R {
+        while TCP_TABLE_LOCK
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        let res = unsafe {
+            let ptr = core::ptr::addr_of_mut!(GLOBAL_TCP_CONNS);
+            f(&mut *ptr)
+        };
+        TCP_TABLE_LOCK.store(false, Ordering::Release);
+        res
+    }
+
+    /// Initializes the persistent network runtime once.
+    /// If `virtio_net_ready` is `false`, the runtime remains safely inactive.
+    /// Returns `true` if newly initialized, `false` if already initialized.
+    pub fn init_net_runtime(virtio_net_ready: bool) -> bool {
+        NETWORK_INIT_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+        if NET_RUNTIME_INIT
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        NET_RUNTIME_ACTIVE.store(virtio_net_ready, Ordering::Release);
+        if virtio_net_ready { NETWORK_INIT_SUCCESS.fetch_add(1, Ordering::Relaxed); }
+        true
+    }
+
+    #[inline]
+    pub fn is_active() -> bool {
+        NET_RUNTIME_ACTIVE.load(Ordering::Acquire)
+    }
+
+    /// Bounded non-ISR network polling iteration.
+    /// Polls at most `max_events` expired timers from `asl_sched` and dispatches
+    /// them to `GLOBAL_TCP_CONNS` outside `TIMER_LOCK`.
+    static ACTIVE_OPEN_TRIGGERED: AtomicBool = AtomicBool::new(false);
+    static POLL_ONCE_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    static ACTIVE_OPEN_ATTEMPTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    static SYN_TX_SUBMITTED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    pub static NETWORK_INIT_ATTEMPTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    pub static NETWORK_INIT_SUCCESS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    pub static NETWORK_TASK_SPAWN_SUCCESS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    pub static NETWORK_TASK_ENTRY_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    pub static BOOT_PROBE_POLL_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    pub static RUNTIME_TASK_POLL_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+    /// Returns `(poll_once_count, active_open_attempts, syn_tx_submitted)`.
+    pub fn stats() -> (u64, u64, u64) {
+        (
+            POLL_ONCE_COUNT.load(Ordering::Acquire),
+            ACTIVE_OPEN_ATTEMPTS.load(Ordering::Acquire),
+            SYN_TX_SUBMITTED.load(Ordering::Acquire),
+        )
+    }
+
+    /// One-time bounded active-open trigger for QEMU/SLIRP TCP validation (`10.0.2.15:40000 -> 10.0.2.2:18080`).
+    pub fn trigger_test_active_open() {
+        if !is_active() || !crate::virtio_net_boot::virtio_net_is_ready() {
+            return;
+        }
+        let cfg = unsafe { *core::ptr::addr_of!(LOCAL_IPV4_CFG) };
+        let Some((local_ip, _, _)) = cfg else {
+            return;
+        };
+        if ACTIVE_OPEN_TRIGGERED.load(Ordering::Acquire) {
+            return;
+        }
+        let now = asl_sched::monotonic_ticks();
+        let owner_opt = with_tcp_conns(|conns| {
+            if ACTIVE_OPEN_TRIGGERED.load(Ordering::Acquire) {
+                return None;
+            }
+            let oid = conns.alloc(40000)?;
+            if let Some(c) = conns.get_mut(oid) {
+                c.begin_active_open(local_ip, [10, 0, 2, 2], 18080, 1000, now);
+            }
+            ACTIVE_OPEN_TRIGGERED.store(true, Ordering::Release);
+            Some(oid)
+        });
+        let Some(owner_id) = owner_opt else {
+            return;
+        };
+        if let Some(src_mac) = crate::virtio_net_boot::virtio_net_mac() {
+            let lookup_ip = next_hop_ip([10, 0, 2, 2]).unwrap_or([10, 0, 2, 2]);
+            let dst_mac = unsafe { (*core::ptr::addr_of!(GLOBAL_ARP_CACHE)).lookup(lookup_ip, now) };
+            if let Some(dmac) = dst_mac {
+                let mut out = [0u8; 64];
+                if let Some(len) = asl_net::tcp::build_tcp_segment_frame(
+                    src_mac,
+                    dmac.0,
+                    local_ip,
+                    [10, 0, 2, 2],
+                    40000,
+                    18080,
+                    1000,
+                    0,
+                    asl_net::tcp::TCP_FLAG_SYN,
+                    &[],
+                    &mut out,
+                ) {
+                    if crate::virtio_net_boot::virtio_net_tx_submit(&out[..len]).is_ok() {
+                        SYN_TX_SUBMITTED.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            } else {
+                let should_tx = unsafe { (*core::ptr::addr_of_mut!(PENDING_ARP)).should_send_request(0, lookup_ip, now) };
+                if should_tx {
+                    let mut arp_frame = [0u8; 42];
+                    if asl_net::arp::build_arp_request_frame(src_mac, local_ip, lookup_ip, &mut arp_frame)
+                        && crate::virtio_net_boot::virtio_net_tx_submit(&arp_frame).is_ok()
+                    {
+                        unsafe { (*core::ptr::addr_of_mut!(PENDING_ARP)).record_tx_success(0, lookup_ip, now); }
+                    }
+                }
+            }
+        }
+        if let Some(h) = asl_sched::register_kernel_timer(owner_id, now.wrapping_add(100)) {
+            with_tcp_conns(|conns| {
+                if let Some(c) = conns.get_mut(owner_id) {
+                    if c.rto_timer.is_none() {
+                        c.arm_rto_timer(h.slot, h.generation);
+                    }
+                }
+            });
+        }
+    }
+
+    static POLL_IN_PROGRESS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+    struct PollReentrancyGuard;
+    impl Drop for PollReentrancyGuard {
+        fn drop(&mut self) {
+            POLL_IN_PROGRESS.store(false, Ordering::Release);
+        }
+    }
+
+    pub fn poll_once(max_events: usize) -> usize {
+        if !is_active() {
+            return 0;
+        }
+        if POLL_IN_PROGRESS
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return 0;
+        }
+        let _reentrancy_guard = PollReentrancyGuard;
+        POLL_ONCE_COUNT.fetch_add(1, Ordering::Relaxed);
+        trigger_test_active_open();
+        let _ = crate::virtio_net_boot::virtio_net_tx_poll_completion(max_events);
+        let now = asl_sched::monotonic_ticks();
+        let mut rx_buf = [0u8; 1514];
+        let mut rx_count = 0usize;
+        while rx_count < max_events {
+            let Some(frame_len) = crate::virtio_net_boot::virtio_net_rx_poll(&mut rx_buf) else {
+                break;
+            };
+            if frame_len >= 42 && rx_buf[12] == 0x08 && rx_buf[13] == 0x06 {
+                if let Ok(arp) = asl_net::arp::ArpPacket::parse(&rx_buf[14..frame_len]) {
+                    if arp.sender_mac.0 != [0u8; 6] && arp.sender_ip != [0u8; 4] {
+                        unsafe {
+                            let cache = core::ptr::addr_of_mut!(GLOBAL_ARP_CACHE);
+                            let _ = (*cache).insert(arp.sender_ip, arp.sender_mac, now, 60_000);
+                            let pending = core::ptr::addr_of_mut!(PENDING_ARP);
+                            (*pending).mark_resolved(0, arp.sender_ip);
+                        }
+                        let mut wake_ids = [0u64; 16];
+                        let wake_n = with_tcp_conns(|conns| conns.collect_waiting_owners(&mut wake_ids));
+                        for &wid in &wake_ids[..wake_n] {
+                            let matches = with_tcp_conns(|conns| {
+                                conns.get_mut(wid)
+                                    .and_then(|c| c.remote_ip)
+                                    .map(|rip| next_hop_ip(rip).unwrap_or(rip) == arp.sender_ip)
+                                    .unwrap_or(false)
+                            });
+                            if matches {
+                                if let Some(h) = asl_sched::register_kernel_timer(wid, now) {
+                                    with_tcp_conns(|conns| {
+                                        if let Some(c) = conns.get_mut(wid) {
+                                            if c.rto_timer.is_none() {
+                                                c.arm_rto_timer(h.slot, h.generation);
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                        if arp.operation == asl_net::arp::ARP_OP_REQUEST {
+                            if let (Some(local_mac), Some((local_ip, _, _))) = (
+                                crate::virtio_net_boot::virtio_net_mac(),
+                                unsafe { *core::ptr::addr_of!(LOCAL_IPV4_CFG) },
+                            ) {
+                                if arp.target_ip == local_ip {
+                                    let mut reply = [0u8; 42];
+                                    reply[0..6].copy_from_slice(&arp.sender_mac.0);
+                                    reply[6..12].copy_from_slice(&local_mac);
+                                    reply[12..14].copy_from_slice(&[0x08, 0x06]);
+                                    reply[14..16].copy_from_slice(&1u16.to_be_bytes());
+                                    reply[16..18].copy_from_slice(&0x0800u16.to_be_bytes());
+                                    reply[18] = 6;
+                                    reply[19] = 4;
+                                    reply[20..22].copy_from_slice(&asl_net::arp::ARP_OP_REPLY.to_be_bytes());
+                                    reply[22..28].copy_from_slice(&local_mac);
+                                    reply[28..32].copy_from_slice(&local_ip);
+                                    reply[32..38].copy_from_slice(&arp.sender_mac.0);
+                                    reply[38..42].copy_from_slice(&arp.sender_ip);
+                                    let _ = crate::virtio_net_boot::virtio_net_tx_submit(&reply);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if frame_len >= 54 && rx_buf[12] == 0x08 && rx_buf[13] == 0x00 {
+                if let Some(seg) = asl_net::tcp::parse_tcp_segment(&rx_buf[..frame_len]) {
+                    let payload = &rx_buf[seg.payload_offset..seg.payload_offset + seg.payload_len];
+                    let mut reply_params: Option<(u8, u32, u32, [u8; 4], [u8; 4], u16, u16)> = None;
+                    with_tcp_conns(|conns| {
+                        let mut ids = [0u64; 16];
+                        let n = conns.collect_waiting_owners(&mut ids);
+                        let _ = n;
+                        for idx in 0..16u64 {
+                            // Match by iterating active slots via get_mut is generation-tagged;
+                            // for now, active-open connection 0 is matched when its tuple matches.
+                            let _ = idx;
+                        }
+                        if let Some(conn) = conns.find_by_tuple(seg.dst_ip, seg.src_ip, seg.dst_port, seg.src_port).and_then(|oid| conns.get_mut(oid)) {
+                            if conn.local_port == seg.dst_port && conn.remote_port == seg.src_port {
+                                if let Some((flags, seq, ack)) = conn.on_segment_received(&seg, payload, now) {
+                                    if let (Some(lip), Some(rip)) = (conn.local_ip, conn.remote_ip) {
+                                        reply_params = Some((flags, seq, ack, lip, rip, conn.local_port, conn.remote_port));
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    if let Some((flags, seq, ack, lip, rip, lp, rp)) = reply_params {
+                        if let Some(src_mac) = crate::virtio_net_boot::virtio_net_mac() {
+                            let lookup_ip = next_hop_ip(rip).unwrap_or(rip);
+                            let dst_mac = unsafe { (*core::ptr::addr_of!(GLOBAL_ARP_CACHE)).lookup(lookup_ip, now) };
+                            if let Some(dmac) = dst_mac {
+                                let mut out = [0u8; 64];
+                                if let Some(len) = asl_net::tcp::build_tcp_segment_frame(
+                                    src_mac, dmac.0, lip, rip, lp, rp, seq, ack, flags, &[], &mut out,
+                                ) {
+                                    if crate::virtio_net_boot::virtio_net_tx_submit(&out[..len]).is_ok() {
+                        SYN_TX_SUBMITTED.fetch_add(1, Ordering::Relaxed);
+                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            rx_count += 1;
+        }
+        let mut processed = 0;
+        while processed < max_events {
+            let Some((handle, owner_id)) = asl_sched::poll_kernel_timer_expired() else {
+                break;
+            };
+            let rearm_deadline: Option<u64> = with_tcp_conns(|conns| {
+                // VirtIO-Net persistent TX handle is not yet exposed outside boot probe;
+                // returning `false` preserves `tx_buf[..tx_len]` without dropping data.
+                let ok = conns.dispatch_rto_event(
+                    owner_id,
+                    handle.slot,
+                    handle.generation,
+                    now,
+                    |conn| {
+                        let Some(src_mac) = crate::virtio_net_boot::virtio_net_mac() else {
+                            return false;
+                        };
+                        let (Some(src_ip), Some(dst_ip)) = (conn.local_ip, conn.remote_ip) else {
+                            return false;
+                        };
+                        let lookup_ip = next_hop_ip(dst_ip).unwrap_or(dst_ip);
+                        let dst_mac = unsafe {
+                            let arp = core::ptr::addr_of!(GLOBAL_ARP_CACHE);
+                            (*arp).lookup(lookup_ip, now)
+                        };
+                        let Some(dst_mac) = dst_mac else {
+                            let should_tx = unsafe {
+                                let pending = core::ptr::addr_of_mut!(PENDING_ARP);
+                                (*pending).should_send_request(0, lookup_ip, now)
+                            };
+                            if should_tx {
+                                let mut arp_frame = [0u8; 42];
+                                if asl_net::arp::build_arp_request_frame(
+                                    src_mac,
+                                    src_ip,
+                                    lookup_ip,
+                                    &mut arp_frame,
+                                ) && crate::virtio_net_boot::virtio_net_tx_submit(&arp_frame).is_ok()
+                                {
+                                    unsafe {
+                                        let pending = core::ptr::addr_of_mut!(PENDING_ARP);
+                                        (*pending).record_tx_success(0, lookup_ip, now);
+                                    }
+                                }
+                            }
+                            return false;
+                        };
+                        let mut frame = [0u8; 1514];
+                        let len_opt = if conn.state == asl_net::tcp::TcpState::SynSent {
+                            asl_net::tcp::build_tcp_segment_frame(
+                                src_mac,
+                                dst_mac.0,
+                                src_ip,
+                                dst_ip,
+                                conn.local_port,
+                                conn.remote_port,
+                                conn.snd_nxt.wrapping_sub(1),
+                                0,
+                                asl_net::tcp::TCP_FLAG_SYN,
+                                &[],
+                                &mut frame,
+                            )
+                        } else {
+                            asl_net::tcp::build_tcp_retransmit_frame(
+                                src_mac,
+                                dst_mac.0,
+                                src_ip,
+                                dst_ip,
+                                conn,
+                                &mut frame,
+                            )
+                        };
+                        let Some(len) = len_opt else {
+                            return false;
+                        };
+                        crate::virtio_net_boot::virtio_net_tx_submit(&frame[..len]).is_ok()
+                    },
+                );
+                if !ok {
+                    conns.get_mut(owner_id).and_then(|c| {
+                        if c.state != asl_net::tcp::TcpState::Closed
+                            && c.has_pending_tx()
+                            && c.retries < 5
+                            && c.rto_timer.is_none()
+                        {
+                            Some(now.wrapping_add(c.rto_ticks.max(1)))
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                }
+            });
+            if let Some(dl) = rearm_deadline {
+                if let Some(h) = asl_sched::register_kernel_timer(owner_id, dl) {
+                    with_tcp_conns(|conns| {
+                        if let Some(c) = conns.get_mut(owner_id) {
+                            if c.rto_timer.is_none() {
+                                c.arm_rto_timer(h.slot, h.generation);
+                            }
+                        }
+                    });
+                }
+            }
+            processed += 1;
+        }
+        processed
+    }
+
+    /// Persistent background kernel task entry for non-ISR network polling.
+    pub extern "C" fn net_runtime_task_entry() -> ! {
+        NETWORK_TASK_ENTRY_COUNT.fetch_add(1, Ordering::Relaxed);
+        loop {
+            let _ = poll_once(8);
+            RUNTIME_TASK_POLL_COUNT.fetch_add(1, Ordering::Relaxed);
+            #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+            unsafe { core::arch::asm!("hlt", options(nomem, nostack)); }
         }
     }
 }

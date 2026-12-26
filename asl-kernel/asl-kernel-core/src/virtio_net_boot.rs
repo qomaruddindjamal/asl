@@ -175,6 +175,7 @@ pub fn probe_and_init_virtio_net<T: PciConfigTransport>(
         }
         let mac = MacAddress(hw_mac);
         early_serial_write_str("[ASL-NET] Legacy BAR0 IoPort validated; hardware MAC read.\n");
+        set_virtio_net_ready(ioport, hw_mac);
 
         // Negotiate VIRTIO_NET_F_MAC (bit 5 = 0x20)
         outl(ioport + 0x04, 0x20);
@@ -346,7 +347,7 @@ pub fn probe_and_init_virtio_net<T: PciConfigTransport>(
                                                 }
 
                                                 let mut dns_rx = false;
-                                                for _ in 0..2_000_000 {
+                                                for _ in 0..20_000_000 {
                                                     fence(Ordering::SeqCst);
                                                     if core::ptr::read_volatile(&raw const RX_RING.used_idx) >= 2 {
                                                         dns_rx = true;
@@ -428,7 +429,7 @@ pub fn probe_and_init_virtio_net<T: PciConfigTransport>(
                                                             TX_RING.avail_idx = 3;
                                                             outw(ioport + 0x10, 1);
 
-                                                            for _ in 0..2_000_000 {
+                                                            for _ in 0..20_000_000 {
                                                                 fence(Ordering::SeqCst);
                                                                 if core::ptr::read_volatile(&raw const TX_RING.used_idx) >= 3 {
                                                                     early_serial_write_str("[ASL-ICMP] ECHO REQUEST SENT (10.0.2.2, id=0x4242, seq=1)\n");
@@ -438,7 +439,7 @@ pub fn probe_and_init_virtio_net<T: PciConfigTransport>(
                                                             }
 
                                                             let mut icmp_rx = false;
-                                                            for _ in 0..2_000_000 {
+                                                            for _ in 0..20_000_000 {
                                                                 fence(Ordering::SeqCst);
                                                                 if core::ptr::read_volatile(&raw const RX_RING.used_idx) >= 3 {
                                                                     icmp_rx = true;
@@ -490,7 +491,7 @@ pub fn probe_and_init_virtio_net<T: PciConfigTransport>(
                                                                             TX_RING.avail_idx = 4;
                                                                             outw(ioport + 0x10, 1);
 
-                                                                            for _ in 0..2_000_000 {
+                                                                            for _ in 0..20_000_000 {
                                                                                 fence(Ordering::SeqCst);
                                                                                 if core::ptr::read_volatile(&raw const TX_RING.used_idx) >= 4 {
                                                                                     early_serial_write_str("[ASL-DHCP] DISCOVER SENT\n");
@@ -500,7 +501,7 @@ pub fn probe_and_init_virtio_net<T: PciConfigTransport>(
                                                                             }
 
                                                                             let mut offer_rx = false;
-                                                                            for _ in 0..2_000_000 {
+                                                                            for _ in 0..20_000_000 {
                                                                                 fence(Ordering::SeqCst);
                                                                                 if core::ptr::read_volatile(&raw const RX_RING.used_idx) >= 4 {
                                                                                     offer_rx = true;
@@ -534,7 +535,7 @@ pub fn probe_and_init_virtio_net<T: PciConfigTransport>(
                                                                                                                         TX_RING.avail_idx = 5;
                                                                                                                         outw(ioport + 0x10, 1);
 
-                                                                                                                        for _ in 0..2_000_000 {
+                                                                                                                        for _ in 0..20_000_000 {
                                                                                                                             fence(Ordering::SeqCst);
                                                                                                                             if core::ptr::read_volatile(&raw const TX_RING.used_idx) >= 5 {
                                                                                                                                 early_serial_write_str("[ASL-DHCP] REQUEST SENT\n");
@@ -542,7 +543,7 @@ pub fn probe_and_init_virtio_net<T: PciConfigTransport>(
                                                                                                                             }
                                                                                                                             core::hint::spin_loop();
                                                                                                                         }
-                                                                                                                        for _ in 0..2_000_000 {
+                                                                                                                        for _ in 0..20_000_000 {
                                                                                                                             fence(Ordering::SeqCst);
                                                                                                                             if core::ptr::read_volatile(&raw const RX_RING.used_idx) >= 5 {
                                                                                                                                 let alen = core::ptr::read_volatile(&raw const RX_RING.used_ring[4].len) as usize;
@@ -578,13 +579,13 @@ pub fn probe_and_init_virtio_net<T: PciConfigTransport>(
                                                                     }
                                                                 }
                                                             }
-                                                            // Live TCP Handshake (SYN -> SYN-ACK -> ACK), Payload Echo & FIN Close via 10.0.2.2:18082
+                                                            // Live TCP Handshake (SYN -> SYN-ACK -> ACK), Payload Echo & FIN Close via 10.0.2.2:18080
                                                             let mut tcp_conn = TcpConnection::new(40000);
-                                                            if tcp_conn.connect(18082).is_ok() {
+                                                            if tcp_conn.connect(18080).is_ok() {
                                                                 let mut tcp_seg = [0u8; 64];
                                                                 let mut ip_tcp = [0u8; 128];
                                                                 let mut send_tcp = |seq: u32, ack: u32, flags: u8, pay: &[u8], slot_idx: usize| -> bool {
-                                                                    if let Ok(tlen) = TcpHeader::serialize(src_ip, gw_ip, 40000, 18082, seq, ack, flags, 4096, pay, &mut tcp_seg) {
+                                                                    if let Ok(tlen) = TcpHeader::serialize(src_ip, gw_ip, 40000, 18080, seq, ack, flags, 4096, pay, &mut tcp_seg) {
                                                                         if let Ok(ilen) = Ipv4Header::serialize(src_ip, gw_ip, IPV4_PROTO_TCP, 64, &tcp_seg[..tlen], &mut ip_tcp) {
                                                                             if let Ok(elen) = EthernetFrame::serialize(gw_mac, mac, EtherType::Ipv4, &ip_tcp[..ilen], &mut TX_BUF.data[LEGACY_HDR_LEN..]) {
                                                                                 TX_BUF.data[..LEGACY_HDR_LEN].fill(0);
@@ -593,7 +594,7 @@ pub fn probe_and_init_virtio_net<T: PciConfigTransport>(
                                                                                 fence(Ordering::SeqCst);
                                                                                 TX_RING.avail_idx = (slot_idx + 1) as u16;
                                                                                 outw(ioport + 0x10, 1);
-                                                                                for _ in 0..2_000_000 {
+                                                                                for _ in 0..20_000_000 {
                                                                                     fence(Ordering::SeqCst);
                                                                                     if core::ptr::read_volatile(&raw const TX_RING.used_idx) >= (slot_idx + 1) as u16 {
                                                                                         return true;
@@ -606,20 +607,27 @@ pub fn probe_and_init_virtio_net<T: PciConfigTransport>(
                                                                     false
                                                                 };
 
-                                                                // Post RX slot 5 for SYN-ACK
-                                                                RX_RING.desc[5] = VringDesc { addr: rx_buf_phys, len: (LEGACY_HDR_LEN + MAX_PACKET_SIZE) as u32, flags: VRING_DESC_F_WRITE, next: 0 };
-                                                                RX_RING.avail_ring[5] = 5;
-                                                                fence(Ordering::SeqCst);
-                                                                RX_RING.avail_idx = 6;
+                                                                // Snapshot RX consumer baseline and publish descriptor at current avail_idx for SYN-ACK
+                                                                fence(Ordering::Acquire);
+                                                                let mut syn_rx = core::ptr::read_volatile(&raw const RX_RING.used_idx);
+                                                                let syn_avail = asl_net::virtio_net::next_ring_slot(RX_RING.avail_idx);
+                                                                RX_RING.desc[syn_avail] = VringDesc { addr: rx_buf_phys, len: (LEGACY_HDR_LEN + MAX_PACKET_SIZE) as u32, flags: VRING_DESC_F_WRITE, next: 0 };
+                                                                RX_RING.avail_ring[syn_avail] = syn_avail as u16;
+                                                                fence(Ordering::Release);
+                                                                RX_RING.avail_idx = RX_RING.avail_idx.wrapping_add(1);
                                                                 outw(ioport + 0x10, 0);
 
                                                                 if send_tcp(1000, 0, TCP_FLAG_SYN, &[], 5) {
-                                                                    early_serial_write_str("[ASL-TCP] SYN SENT (10.0.2.2:18082)\n");
-                                                                    for _ in 0..2_000_000 {
+                                                                    early_serial_write_str("[ASL-TCP] SYN SENT (10.0.2.2:18080)\n");
+                                                                    for _ in 0..20_000_000 {
                                                                         fence(Ordering::SeqCst);
-                                                                        if core::ptr::read_volatile(&raw const RX_RING.used_idx) >= 6 {
-                                                                            let rlen = core::ptr::read_volatile(&raw const RX_RING.used_ring[5].len) as usize;
-                                                                            if rlen > LEGACY_HDR_LEN {
+                                                                        while syn_rx != core::ptr::read_volatile(&raw const RX_RING.used_idx) {
+                                                                            fence(Ordering::Acquire);
+                                                                            let elem = core::ptr::read_volatile(&raw const RX_RING.used_ring[asl_net::virtio_net::next_ring_slot(syn_rx)]);
+                                                                            let rlen = elem.len as usize;
+                                                                            let rid = elem.id as usize;
+                                                                            syn_rx = syn_rx.wrapping_add(1);
+                                                                            if let Some((_rid, rlen)) = asl_net::virtio_net::validate_rx_completion(elem.id, elem.len, LEGACY_HDR_LEN, MAX_PACKET_SIZE) {
                                                                                 if let Ok(eth6) = EthernetFrame::parse(&RX_BUF.data[LEGACY_HDR_LEN..rlen]) {
                                                                                     if let Ok((ip6, ip_pay6)) = Ipv4Header::parse(eth6.payload) {
                                                                                         if ip6.protocol == IPV4_PROTO_TCP && tcp_pseudo_checksum(ip6.src, ip6.dst, ip_pay6) == 0 {
@@ -638,20 +646,32 @@ pub fn probe_and_init_virtio_net<T: PciConfigTransport>(
                                                                                                         outw(ioport + 0x10, 0);
                                                                                                         if send_tcp(tcp_conn.snd_nxt, tcp_conn.rcv_nxt, TCP_FLAG_PSH | TCP_FLAG_ACK, b"ASL-TCP-PING", 7) {
                                                                                                             early_serial_write_str("[ASL-TCP] PAYLOAD SENT (ASL-TCP-PING)\n");
-                                                                                                            let mut next_rx = 6u16;
+                                                                                                            let mut next_rx = core::ptr::read_volatile(&raw const RX_RING.used_idx);
                                                                                                             let mut payload_ok = false;
-                                                                                                            for _ in 0..2_000_000 {
+                                                                                                            for _ in 0..20_000_000 {
                                                                                                                 fence(Ordering::SeqCst);
                                                                                                                 let u_idx = core::ptr::read_volatile(&raw const RX_RING.used_idx);
                                                                                                                 while next_rx < u_idx {
-                                                                                                                    let plen = core::ptr::read_volatile(&raw const RX_RING.used_ring[next_rx as usize].len) as usize;
-                                                                                                                    next_rx += 1;
+                                                                                                                    fence(Ordering::Acquire);
+                                                                                                                    let elem = core::ptr::read_volatile(&raw const RX_RING.used_ring[(next_rx as usize) % 256]);
+                                                                                                                    let plen = elem.len as usize;
+                                                                                                                    let rid = elem.id as u16;
+                                                                                                                    next_rx = next_rx.wrapping_add(1);
+                                                                                                                    let avail_slot = (RX_RING.avail_idx as usize) % 256;
+                                                                                                                    RX_RING.avail_ring[avail_slot] = rid;
+                                                                                                                    fence(Ordering::Release);
+                                                                                                                    RX_RING.avail_idx = RX_RING.avail_idx.wrapping_add(1);
+                                                                                                                    outw(ioport + 16, 0);
                                                                                                                     if plen > LEGACY_HDR_LEN {
                                                                                                                         if let Ok(eth7) = EthernetFrame::parse(&RX_BUF.data[LEGACY_HDR_LEN..plen]) {
                                                                                                                             if let Ok((ip7, ip_pay7)) = Ipv4Header::parse(eth7.payload) {
                                                                                                                                 if ip7.protocol == IPV4_PROTO_TCP && tcp_pseudo_checksum(ip7.src, ip7.dst, ip_pay7) == 0 {
                                                                                                                                     if let Ok(seg7) = TcpHeader::parse(ip_pay7) {
-                                                                                                                                        if seg7.payload == b"ASL-TCP-PING" {
+                                                                                                                                        if seg7.src_port == 18080 && seg7.dst_port == 40000 && seg7.payload == b"ASL-TCP-PONG\n" {
+                                            early_serial_write_str("[ASL-TCP] RX PAYLOAD RECEIVED\n");
+                                            if true {
+                                                early_serial_write_str("[ASL-TCP] RX PAYLOAD VALIDATED: ASL-TCP-PONG\n");
+                                            }
                                                                                                                                             early_serial_write_str("[ASL-TCP] PAYLOAD RECEIVED & VERIFIED\n");
                                                                                                                                             payload_ok = true;
                                                                                                                                             break;
@@ -700,4 +720,236 @@ pub fn probe_and_init_virtio_net<T: PciConfigTransport>(
             early_serial_write_str("[ASL-NET] LIVE RX TIMEOUT (no ARP reply).\n");
         }
     }
+}
+
+
+// ---------------------------------------------------------------------------
+// Phase 2.9.4: Persistent VirtIO-Net TX Handle & Descriptor Lifecycle
+// ---------------------------------------------------------------------------
+
+static VIRTIO_NET_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static VIRTIO_NET_IO_BASE: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
+static VIRTIO_NET_TX_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static mut TX_DMA_POOL: [DmaPacketBuf; 16] = [const { DmaPacketBuf { data: [0u8; 2048] } }; 16];
+static mut TX_DESC_IN_USE: [bool; 16] = [false; 16];
+static mut TX_LAST_USED_IDX: u16 = 0;
+
+/// Marks the persistent VirtIO-Net TX handle as ready with its PCI I/O base.
+static VIRTIO_NET_MAC: [core::sync::atomic::AtomicU8; 6] = [
+    core::sync::atomic::AtomicU8::new(0),
+    core::sync::atomic::AtomicU8::new(0),
+    core::sync::atomic::AtomicU8::new(0),
+    core::sync::atomic::AtomicU8::new(0),
+    core::sync::atomic::AtomicU8::new(0),
+    core::sync::atomic::AtomicU8::new(0),
+];
+
+/// Returns the hardware MAC address if VirtIO-Net is initialized and ready.
+pub fn virtio_net_mac() -> Option<[u8; 6]> {
+    if !virtio_net_is_ready() {
+        return None;
+    }
+    let mut mac = [0u8; 6];
+    for i in 0..6 {
+        mac[i] = VIRTIO_NET_MAC[i].load(core::sync::atomic::Ordering::Acquire);
+    }
+    Some(mac)
+}
+
+pub fn set_virtio_net_ready(io_base: u16, mac: [u8; 6]) {
+    for i in 0..6 {
+        VIRTIO_NET_MAC[i].store(mac[i], core::sync::atomic::Ordering::Release);
+    }
+    VIRTIO_NET_IO_BASE.store(io_base, core::sync::atomic::Ordering::Release);
+    VIRTIO_NET_READY.store(true, core::sync::atomic::Ordering::Release);
+}
+
+/// Returns `true` if the persistent VirtIO-Net TX handle is initialized and ready.
+#[inline]
+pub fn virtio_net_is_ready() -> bool {
+    VIRTIO_NET_READY.load(core::sync::atomic::Ordering::Acquire)
+}
+
+#[inline]
+fn with_tx_lock<R>(f: impl FnOnce() -> R) -> R {
+    while VIRTIO_NET_TX_LOCK
+        .compare_exchange_weak(
+            false,
+            true,
+            core::sync::atomic::Ordering::Acquire,
+            core::sync::atomic::Ordering::Relaxed,
+        )
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+    let res = f();
+    VIRTIO_NET_TX_LOCK.store(false, core::sync::atomic::Ordering::Release);
+    res
+}
+
+/// Submits an Ethernet frame to the persistent VirtIO-Net TX virtqueue (queue 1).
+/// Prepends the 10-byte legacy VirtIO-Net header, allocates a free descriptor
+/// from `0..16`, notifies the device, and returns the descriptor index.
+pub fn virtio_net_tx_submit(frame: &[u8]) -> Result<u16, &'static str> {
+    if !virtio_net_is_ready() {
+        return Err("virtio-net not ready");
+    }
+    if frame.is_empty() || frame.len() > 2038 {
+        return Err("invalid frame length");
+    }
+    let io_base = VIRTIO_NET_IO_BASE.load(core::sync::atomic::Ordering::Acquire);
+    with_tx_lock(|| unsafe {
+        let in_use = core::ptr::addr_of_mut!(TX_DESC_IN_USE);
+        let mut free_idx: Option<usize> = None;
+        for i in 0..16 {
+            if !(*in_use)[i] {
+                free_idx = Some(i);
+                break;
+            }
+        }
+        let Some(slot) = free_idx else {
+            return Err("tx queue exhausted");
+        };
+
+        let pool = core::ptr::addr_of_mut!(TX_DMA_POOL);
+        let buf = &mut (*pool)[slot].data;
+        buf[..10].fill(0);
+        buf[10..10 + frame.len()].copy_from_slice(frame);
+
+        let tx_ring = core::ptr::addr_of_mut!(TX_RING);
+        (*tx_ring).desc[slot].addr = buf.as_ptr() as u64;
+        (*tx_ring).desc[slot].len = (10 + frame.len()) as u32;
+        (*tx_ring).desc[slot].flags = 0;
+        (*tx_ring).desc[slot].next = 0;
+
+        let avail_slot = ((*tx_ring).avail_idx as usize) % 256;
+        (*tx_ring).avail_ring[avail_slot] = slot as u16;
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        (*tx_ring).avail_idx = (*tx_ring).avail_idx.wrapping_add(1);
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+
+        (*in_use)[slot] = true;
+
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+        {
+            let notify_port = io_base.wrapping_add(16);
+            core::arch::asm!(
+                "out dx, ax",
+                in("dx") notify_port,
+                in("ax") 1u16,
+                options(nomem, nostack)
+            );
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+        let _ = io_base;
+
+        Ok(slot as u16)
+    })
+}
+
+/// Polls up to `max_completions` used TX descriptors and reclaims them.
+pub fn virtio_net_tx_poll_completion(max_completions: usize) -> usize {
+    if !virtio_net_is_ready() {
+        return 0;
+    }
+    with_tx_lock(|| unsafe {
+        let tx_ring = core::ptr::addr_of!(TX_RING);
+        let used_idx = core::ptr::read_volatile(core::ptr::addr_of!((*tx_ring).used_idx));
+        let last_used = core::ptr::addr_of_mut!(TX_LAST_USED_IDX);
+        let in_use = core::ptr::addr_of_mut!(TX_DESC_IN_USE);
+        let mut reclaimed = 0usize;
+        while *last_used != used_idx && reclaimed < max_completions {
+            let ring_slot = (*last_used as usize) % 256;
+            let desc_id = (*tx_ring).used_ring[ring_slot].id as usize;
+            if desc_id < 16 {
+                (*in_use)[desc_id] = false;
+            }
+            *last_used = (*last_used).wrapping_add(1);
+            reclaimed += 1;
+        }
+        reclaimed
+    })
+}
+
+
+// ---------------------------------------------------------------------------
+// Phase 2.9.8: Persistent VirtIO-Net RX Polling & Descriptor Recycling
+// ---------------------------------------------------------------------------
+
+static VIRTIO_NET_RX_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static mut RX_DMA_POOL: [DmaPacketBuf; 16] = [const { DmaPacketBuf { data: [0u8; 2048] } }; 16];
+static mut RX_LAST_USED_IDX: u16 = 0;
+
+/// Polls at most one completed RX descriptor from `RX_RING` (queue 0),
+/// copies the Ethernet frame (stripping the 10-byte VirtIO-Net header) into `out`,
+/// recycles the descriptor back into `RX_RING.avail_ring`, and notifies queue 0.
+pub fn virtio_net_rx_poll(out: &mut [u8]) -> Option<usize> {
+    if !virtio_net_is_ready() || out.is_empty() {
+        return None;
+    }
+    while VIRTIO_NET_RX_LOCK
+        .compare_exchange_weak(
+            false,
+            true,
+            core::sync::atomic::Ordering::Acquire,
+            core::sync::atomic::Ordering::Relaxed,
+        )
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+
+    let result = unsafe {
+        let rx_ring = core::ptr::addr_of_mut!(RX_RING);
+        let used_idx = core::ptr::read_volatile(core::ptr::addr_of!((*rx_ring).used_idx));
+        let last_used = core::ptr::addr_of_mut!(RX_LAST_USED_IDX);
+        if *last_used == used_idx {
+            None
+        } else {
+            let ring_slot = (*last_used as usize) % 256;
+            let elem = (*rx_ring).used_ring[ring_slot];
+            let desc_id = elem.id as usize;
+            let total_len = elem.len as usize;
+            *last_used = (*last_used).wrapping_add(1);
+
+            let mut copied = None;
+            if desc_id < 16 && total_len > 10 && total_len <= 2048 {
+                let frame_len = total_len - 10;
+                if frame_len <= out.len() {
+                    let pool = core::ptr::addr_of!(RX_DMA_POOL);
+                    out[..frame_len].copy_from_slice(&(&(*pool)[desc_id].data)[10..10 + frame_len]);
+                    copied = Some(frame_len);
+                }
+                // Recycle descriptor back to device
+                let pool_mut = core::ptr::addr_of_mut!(RX_DMA_POOL);
+                (*rx_ring).desc[desc_id].addr = (*pool_mut)[desc_id].data.as_ptr() as u64;
+                (*rx_ring).desc[desc_id].len = 2048;
+                (*rx_ring).desc[desc_id].flags = VRING_DESC_F_WRITE;
+                (*rx_ring).desc[desc_id].next = 0;
+
+                let avail_slot = ((*rx_ring).avail_idx as usize) % 256;
+                (*rx_ring).avail_ring[avail_slot] = desc_id as u16;
+                core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+                (*rx_ring).avail_idx = (*rx_ring).avail_idx.wrapping_add(1);
+                core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+
+                #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+                {
+                    let io_base = VIRTIO_NET_IO_BASE.load(core::sync::atomic::Ordering::Acquire);
+                    let notify_port = io_base.wrapping_add(16);
+                    core::arch::asm!(
+                        "out dx, ax",
+                        in("dx") notify_port,
+                        in("ax") 0u16,
+                        options(nomem, nostack)
+                    );
+                }
+            }
+            copied
+        }
+    };
+
+    VIRTIO_NET_RX_LOCK.store(false, core::sync::atomic::Ordering::Release);
+    result
 }

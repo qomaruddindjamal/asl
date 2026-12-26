@@ -32,7 +32,7 @@ dependencies = [
 
 [[package]]
 name = "asl-cockpit-shell"
-version = "0.1.0"
+version = "1.0.5"
 dependencies = [
  "asl-driver-pci",
  "asl-driver-ps2-keyboard",

@@ -93,6 +93,7 @@ impl ModifierState {
 pub struct Ps2Keyboard {
     pub modifiers: ModifierState,
     pub ring_buffer: KeyboardRingBuffer,
+    pub irq_queue: LockFreeScancodeQueue<64>,
     pub extended_scancode: bool,
 }
 
@@ -101,8 +102,17 @@ impl Ps2Keyboard {
         Self {
             modifiers: ModifierState::new(),
             ring_buffer: KeyboardRingBuffer::new(),
+            irq_queue: LockFreeScancodeQueue::new(),
             extended_scancode: false,
         }
+    }
+
+    pub fn handle_irq_scancode(&self, scancode: u8) -> bool {
+        self.irq_queue.push_irq(scancode)
+    }
+
+    pub fn poll_irq_scancode(&self) -> Option<u8> {
+        self.irq_queue.pop()
     }
 
     /// Menerjemahkan scan-code Set 1 ke karakter ASCII

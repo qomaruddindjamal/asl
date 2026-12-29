@@ -11,6 +11,7 @@
 
 pub mod capabilities;
 pub mod framework;
+pub mod discovery;
 pub mod inventory;
 
 /// Kapasitas maksimum perangkat PCI yang dapat ditampung dalam buffer statis

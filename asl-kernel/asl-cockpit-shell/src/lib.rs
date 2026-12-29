@@ -4124,3 +4124,79 @@ mod tests {
         );
     }
 }
+
+
+/// Ringkasan status isolasi subsistem DMA (IovaLease / VT-d), antrean NPU, dan lock VPU (CCTV).
+/// Allocation-free (`#![no_std]`) untuk telemetri `asl-cockpit-shell`.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct SubsystemDiagSnapshot {
+    pub dma_iova_lease_ready: bool,
+    pub vtd_iommu_active: bool,
+    pub npu_queue_depth: usize,
+    pub npu_inferences_total: u64,
+    pub cctv_vpu_locked_channels: u16,
+}
+
+impl SubsystemDiagSnapshot {
+    pub const fn new(
+        dma_iova_lease_ready: bool,
+        vtd_iommu_active: bool,
+        npu_queue_depth: usize,
+        npu_inferences_total: u64,
+        cctv_vpu_locked_channels: u16,
+    ) -> Self {
+        Self {
+            dma_iova_lease_ready,
+            vtd_iommu_active,
+            npu_queue_depth,
+            npu_inferences_total,
+            cctv_vpu_locked_channels,
+        }
+    }
+
+    /// Tulis ringkasan diagnostik satu baris ke buffer byte tetap (tanpa alokasi heap).
+    pub fn format_summary(&self, out: &mut [u8]) -> usize {
+        use core::fmt::Write;
+        struct BufWriter<'a> {
+            buf: &'a mut [u8],
+            pos: usize,
+        }
+        impl<'a> Write for BufWriter<'a> {
+            fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                let bytes = s.as_bytes();
+                let rem = self.buf.len().saturating_sub(self.pos);
+                let n = bytes.len().min(rem);
+                self.buf[self.pos..self.pos + n].copy_from_slice(&bytes[..n]);
+                self.pos += n;
+                Ok(())
+            }
+        }
+        let mut w = BufWriter { buf: out, pos: 0 };
+        let dma = if self.dma_iova_lease_ready {
+            "READY"
+        } else {
+            "NOT_READY"
+        };
+        let vtd = if self.vtd_iommu_active { "ON" } else { "OFF" };
+        let _ = write!(
+            w,
+            "DMA={} VTD={} NPU_Q={} NPU_DONE={} CCTV_VPU_LOCK={}",
+            dma, vtd, self.npu_queue_depth, self.npu_inferences_total, self.cctv_vpu_locked_channels
+        );
+        w.pos
+    }
+}
+
+#[cfg(test)]
+mod m3_diag_tests {
+    use super::*;
+
+    #[test]
+    fn test_subsystem_diag_snapshot_format() {
+        let snap = SubsystemDiagSnapshot::new(true, true, 3, 42, 2);
+        let mut buf = [0u8; 128];
+        let n = snap.format_summary(&mut buf);
+        let text = core::str::from_utf8(&buf[..n]).unwrap();
+        assert_eq!(text, "DMA=READY VTD=ON NPU_Q=3 NPU_DONE=42 CCTV_VPU_LOCK=2");
+    }
+}

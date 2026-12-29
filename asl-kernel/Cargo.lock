@@ -32,7 +32,7 @@ dependencies = [
 
 [[package]]
 name = "asl-cockpit-shell"
-version = "0.1.0"
+version = "1.0.6"
 dependencies = [
  "asl-driver-pci",
  "asl-driver-ps2-keyboard",
@@ -239,5 +239,6 @@ name = "asl-undi-npu"
 version = "0.1.0"
 dependencies = [
  "asl-cctv-dma",
+ "asl-hal",
  "asl-memory",
 ]

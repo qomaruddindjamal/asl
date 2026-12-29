@@ -148,6 +148,38 @@ impl VideoDmaPipelineEngine {
         Ok(())
     }
 
+    /// Registrasi buffer frame video dengan validasi `DmaAddressSpace::validate_pin`
+    /// dan pemeriksaan volatile `is_locked_by_vpu()` agar buffer aktif VPU tidak ditimpa.
+    pub fn setup_channel_buffer_validated(
+        &mut self,
+        dma_space: &impl asl_hal::DmaAddressSpace,
+        channel: u8,
+        slot: usize,
+        lease_y: &asl_hal::IovaLease,
+        lease_uv: &asl_hal::IovaLease,
+        partition_id: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<(), &'static str> {
+        let ch = channel as usize;
+        if ch >= MAX_VIDEO_CHANNELS || slot >= FRAMES_PER_CHANNEL_RING {
+            return Err("ERR_INVALID_VIDEO_CHANNEL_OR_SLOT");
+        }
+        if self.channels[ch][slot].is_locked_by_vpu() {
+            return Err("ERR_BUFFER_LOCKED_BY_VPU");
+        }
+        if lease_y.partition_id() != partition_id || lease_uv.partition_id() != partition_id {
+            return Err("ERR_LEASE_PARTITION_MISMATCH");
+        }
+        dma_space
+            .validate_pin(lease_y)
+            .map_err(|_| "ERR_INVALID_LEASE_Y")?;
+        dma_space
+            .validate_pin(lease_uv)
+            .map_err(|_| "ERR_INVALID_LEASE_UV")?;
+        self.setup_channel_buffer(channel, slot, lease_y, lease_uv, width, height)
+    }
+
     /// Penanganan notifikasi hardware saat 1 frame selesai di-DMA oleh sensor
     pub fn on_hardware_frame_complete(&mut self, channel: u8) -> Option<VideoFrameBuffer> {
         let ch = channel as usize;
@@ -326,5 +358,40 @@ mod tests {
         // milik partisi 5 -> CrossPartitionViolation (bukan diam-diam lolos)
         let res = space.translate_and_check(7, 0x1008_0000, CHROMA_480P as usize, true);
         assert_eq!(res, Err(asl_hal::DmaAddressFault::CrossPartitionViolation));
+    }
+}
+
+
+#[cfg(test)]
+mod m2_dma_lease_tests {
+    use super::*;
+    use asl_hal::{BounceAddressSpace, DmaAddressSpace};
+
+    #[test]
+    fn test_cctv_validated_buffer_registration_and_vpu_lock_guard() {
+        let mut dma = BounceAddressSpace::new(0x1000_0000);
+        let lease_y = dma.stage(3, &[0u8; 64]).unwrap();
+        let lease_uv = dma.stage(3, &[0u8; 64]).unwrap();
+        let mut engine = VideoDmaPipelineEngine::new();
+
+        // Valid lease succeeds (8x8 NV12: Y=64, UV=32).
+        assert!(engine
+            .setup_channel_buffer_validated(&dma, 0, 0, &lease_y, &lease_uv, 3, 8, 8)
+            .is_ok());
+
+        // Lock buffer via volatile VPU flag -> must reject overwrite.
+        engine.channels[0][0].set_vpu_locked(true);
+        assert_eq!(
+            engine.setup_channel_buffer_validated(&dma, 0, 0, &lease_y, &lease_uv, 3, 8, 8),
+            Err("ERR_BUFFER_LOCKED_BY_VPU")
+        );
+
+        // Unlock and unpin -> stale lease must be rejected.
+        engine.channels[0][0].set_vpu_locked(false);
+        dma.unpin(&lease_y).unwrap();
+        assert_eq!(
+            engine.setup_channel_buffer_validated(&dma, 0, 0, &lease_y, &lease_uv, 3, 8, 8),
+            Err("ERR_INVALID_LEASE_Y")
+        );
     }
 }

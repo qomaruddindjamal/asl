@@ -1,0 +1,14 @@
+# ASL Kernel v1.0.5 — Distribution Artifact Manifest (Retained Phase 2.10.19 ISO + Evidence)
+# Note: v1.0.5 is In Development / Not Released. This is NOT a newly built final release ISO.
+# Official distribution filename (local binary copy created; GitHub Release NOT YET PUBLISHED):
+#   asl-core-kernel-v1.0.5.iso
+# Intended GitHub Release asset URL:
+#   https://github.com/qomaruddindjamal/asl/releases/download/v1.0.5/asl-core-kernel-v1.0.5.iso
+# Verify SHA-256 matches the retained source artifact below.
+# Verify on Windows: Get-FileHash -Algorithm SHA256 <path>
+9F9E3A4587EB686885F8EE7F24B85E696F0410CCE7E7E3F5B8748AC04182E542  asl-core-kernel-v1.0.5.iso
+9F9E3A4587EB686885F8EE7F24B85E696F0410CCE7E7E3F5B8748AC04182E542  artifacts/phase-2.10.19/asl-v1.0.5-phase-2.10.19.iso
+AB7B8BDEC01B10A6E9CFC1C77BA9B765C38E1EBAD921C32BD56DDAFDE88F2F9C  artifacts/release-evidence-v1.0.5/serial.log
+B1124DD25C32BECF21411A991B7AB5F9DFE9D11A81368C48F1EB6F2F909485C9  artifacts/release-evidence-v1.0.5/serial_screenshot_run.log
+BE98EA674F85B3177872566427E9D612D109532BC66C98994F61E84066687CF2  artifacts/release-evidence-v1.0.5/screenshots/boot/asl-v1.0.5-boot.png
+BE98EA674F85B3177872566427E9D612D109532BC66C98994F61E84066687CF2  artifacts/release-evidence-v1.0.5/screenshots/runtime/asl-v1.0.5-runtime.png

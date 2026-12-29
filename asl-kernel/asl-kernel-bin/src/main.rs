@@ -106,6 +106,38 @@ pub struct LimineFramebufferRequest {
 unsafe impl Sync for LimineFramebufferRequest {}
 
 #[repr(C)]
+pub struct LimineFile {
+    pub revision: u64,
+    pub address: *mut u8,
+    pub size: u64,
+    pub path: *const u8,
+    pub cmdline: *const u8,
+}
+
+#[repr(C)]
+pub struct LimineModuleResponse {
+    pub revision: u64,
+    pub module_count: u64,
+    pub modules: *const *const LimineFile,
+}
+
+#[repr(C)]
+pub struct LimineModuleRequest {
+    pub id: [u64; 4],
+    pub revision: u64,
+    pub response: *const LimineModuleResponse,
+}
+unsafe impl Sync for LimineModuleRequest {}
+
+#[used]
+#[link_section = ".limine_requests"]
+static MODULE_REQUEST: LimineModuleRequest = LimineModuleRequest {
+    id: [0xc7b1dd30df4c8b88, 0x0a82e883a194f07b, 0x3e7e279702be32af, 0xca1c4f3bd1280cee],
+    revision: 0,
+    response: core::ptr::null(),
+};
+
+#[repr(C)]
 pub struct LimineHHDMResponse {
     pub revision: u64,
     pub offset: u64,
@@ -685,6 +717,29 @@ static AP_ONLINE_COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::Atom
                     }
                 } else {
                     SERIAL.write_str("[ASL-CHK] STAGE 9 SMP_AP_STARTUP: FAILURE (TIMEOUT)\n");
+                }
+            }
+        }
+    }
+
+    let mod_resp = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(MODULE_REQUEST.response)) };
+    if !mod_resp.is_null() {
+        let resp = unsafe { &*mod_resp };
+        if resp.module_count > 0 && !resp.modules.is_null() {
+            let file_ptr = unsafe { *resp.modules };
+            if !file_ptr.is_null() {
+                let f = unsafe { &*file_ptr };
+                SERIAL.write_str("[ASL-MOD] MODULE DISCOVERED\n");
+                if !f.address.is_null() && f.size > 0 {
+                    let slice = unsafe { core::slice::from_raw_parts(f.address, f.size as usize) };
+                    match asl_kernel_core::validate_et_exec_module(slice) {
+                        Ok(_entry) => SERIAL.write_str("[ASL-ELF64] ET_EXEC VALIDATED & LOADED\n"),
+                        Err(e) => {
+                            SERIAL.write_str("[ASL-ELF64] INVALID MODULE: ");
+                            SERIAL.write_str(e);
+                            SERIAL.write_str("\n");
+                        }
+                    }
                 }
             }
         }

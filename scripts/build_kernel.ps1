@@ -120,8 +120,8 @@ switch ($Action) {
         #    is honoured when set; otherwise the baked constant 1767225600
         #    (2026-01-01T00:00:00Z) is used so two clean builds on one host match.
         $isoOutput = Join-Path $Workspace "target\asl-core-kernel.iso"
-        $isoRootCygwin = "/cygdrive/c/asl/asl-kernel/target/iso_root"
-        $isoOutputCygwin = "/cygdrive/c/asl/asl-kernel/target/asl-core-kernel.iso"
+        $isoRootCygwin = "/cygdrive/" + (Join-Path $Workspace "target\iso_root").Substring(0,1).ToLower() + (Join-Path $Workspace "target\iso_root").Substring(2).Replace('\', '/')
+        $isoOutputCygwin = "/cygdrive/" + $isoOutput.Substring(0,1).ToLower() + $isoOutput.Substring(2).Replace('\', '/')
 
         $epochDefault = 1767225600
         if ($env:SOURCE_DATE_EPOCH -match '^\d{1,10}$') {

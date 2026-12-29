@@ -1,12 +1,12 @@
-# ASL Kernel v1.0.6 (Release Candidate — Conditional)
+# ASL Kernel v1.0.6
 
 **ASL Kernel** adalah **Hybrid Modular Microkernel** bare-metal `#![no_std]` berbahasa Rust untuk arsitektur `x86_64-unknown-none` dengan bootloader Limine, mengadopsi prinsip **IMA / ARINC 653** dan **AFDX-style IPC (ARINC 664)** (DO-178C-aligned, ladder DAL-C → DAL-A; *bukan* klaim sertifikasi DAL-A).
 
 > **Urutan Rilis Wajib (`v1.0.3 → v1.0.4 → v1.0.5 → v1.0.6`):**
-> - **v1.0.3** — Previously released ([GitHub Release](https://github.com/qomaruddindjamal/asl/releases/tag/v1.0.3)).
-> - **v1.0.4** — Latest publicly verified release on `main` ([GitHub Release](https://github.com/qomaruddindjamal/asl/releases/tag/v1.0.4)).
-> - **v1.0.5** — Pending release / baseline (`feat/v1.0.5-priority1` @ `889378c`, tag lokal `v1.0.5`).
-> - **v1.0.6** — **Release Candidate.
+> - **v1.0.3** — Rilis sebelumnya ([GitHub Release](https://github.com/qomaruddindjamal/asl/releases/tag/v1.0.3)).
+> - **v1.0.4** — Rilis resmi sebelumnya ([GitHub Release](https://github.com/qomaruddindjamal/asl/releases/tag/v1.0.4)).
+> - **v1.0.5** — Resmi dirilis ([GitHub Release](https://github.com/qomaruddindjamal/asl/releases/tag/v1.0.5)).
+> - **v1.0.6** — **Versi terbaru dan resmi dirilis** ([GitHub Release](https://github.com/qomaruddindjamal/asl/releases/tag/v1.0.6), tag `v1.0.6` @ `7ac2e92`).
 
 ---
 

@@ -115,12 +115,17 @@ pub struct SplitVirtqueueState {
     pub last_used_idx: u16,
     pub next_desc: u16,
     pub num_free: u16,
+    /// Fixed-size ownership bitmap (1 = allocated, 0 = free) for up to 256 descriptors.
+    pub alloc_bitmap: [u64; 4],
 }
 
 impl SplitVirtqueueState {
+    pub const MAX_TRACKED_DESCS: u16 = 256;
+
     pub fn new(queue_size: u16) -> Result<Self, &'static str> {
-        if queue_size == 0 || !queue_size.is_power_of_two() {
-            return Err("Virtqueue size must be a non-zero power of two");
+        if queue_size == 0 || !queue_size.is_power_of_two() || queue_size > Self::MAX_TRACKED_DESCS
+        {
+            return Err("Virtqueue size must be a non-zero power of two <= 256");
         }
         Ok(Self {
             queue_size,
@@ -128,6 +133,7 @@ impl SplitVirtqueueState {
             last_used_idx: 0,
             next_desc: 0,
             num_free: queue_size,
+            alloc_bitmap: [0u64; 4],
         })
     }
 
@@ -135,14 +141,52 @@ impl SplitVirtqueueState {
         if self.num_free == 0 {
             return Err("Virtqueue descriptor table full");
         }
-        let idx = self.next_desc;
-        self.next_desc = (self.next_desc + 1) % self.queue_size;
-        self.num_free -= 1;
-        Ok(idx)
+        for offset in 0..self.queue_size {
+            let idx = (self.next_desc + offset) % self.queue_size;
+            let word = (idx / 64) as usize;
+            let bit = idx % 64;
+            if (self.alloc_bitmap[word] & (1u64 << bit)) == 0 {
+                self.alloc_bitmap[word] |= 1u64 << bit;
+                self.next_desc = (idx + 1) % self.queue_size;
+                self.num_free -= 1;
+                return Ok(idx);
+            }
+        }
+        Err("Virtqueue descriptor table full")
     }
 
+    /// Membebaskan satu descriptor berdasarkan ID dengan validasi batas & anti double-free.
+    pub fn free_desc_id(&mut self, id: u16) -> Result<(), &'static str> {
+        if id >= self.queue_size {
+            return Err("Virtqueue descriptor ID out of bounds");
+        }
+        let word = (id / 64) as usize;
+        let bit = id % 64;
+        let mask = 1u64 << bit;
+        if (self.alloc_bitmap[word] & mask) == 0 {
+            return Err("Virtqueue descriptor double-free detected");
+        }
+        self.alloc_bitmap[word] &= !mask;
+        self.num_free += 1;
+        Ok(())
+    }
+
+    /// Kompatibilitas mundur: membebaskan hingga `count` descriptor yang sedang teralokasi.
     pub fn free_desc(&mut self, count: u16) {
-        self.num_free = (self.num_free + count).min(self.queue_size);
+        let mut freed = 0u16;
+        for id in 0..self.queue_size {
+            if freed >= count {
+                break;
+            }
+            let word = (id / 64) as usize;
+            let bit = id % 64;
+            let mask = 1u64 << bit;
+            if (self.alloc_bitmap[word] & mask) != 0 {
+                self.alloc_bitmap[word] &= !mask;
+                self.num_free += 1;
+                freed += 1;
+            }
+        }
     }
 
     pub fn next_avail_slot(&mut self) -> u16 {
@@ -221,5 +265,18 @@ mod tests {
     fn test_split_virtqueue_rejects_non_power_of_two() {
         assert!(SplitVirtqueueState::new(0).is_err());
         assert!(SplitVirtqueueState::new(3).is_err());
+    }
+
+    #[test]
+    fn test_virtq_free_desc_id_bounds_and_double_free() {
+        let mut q = SplitVirtqueueState::new(4).unwrap();
+        let d0 = q.alloc_desc().unwrap();
+        let d1 = q.alloc_desc().unwrap();
+        assert_eq!(d0, 0);
+        assert_eq!(d1, 1);
+        assert!(q.free_desc_id(4).is_err());
+        assert!(q.free_desc_id(d0).is_ok());
+        assert!(q.free_desc_id(d0).is_err());
+        assert_eq!(q.num_free, 3);
     }
 }

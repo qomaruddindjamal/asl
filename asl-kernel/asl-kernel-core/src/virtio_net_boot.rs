@@ -730,7 +730,10 @@ pub fn probe_and_init_virtio_net<T: PciConfigTransport>(
 static VIRTIO_NET_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static VIRTIO_NET_IO_BASE: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
 static VIRTIO_NET_TX_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+#[cfg(not(feature = "low-ram-3mb"))]
 static mut TX_DMA_POOL: [DmaPacketBuf; 16] = [const { DmaPacketBuf { data: [0u8; 2048] } }; 16];
+#[cfg(feature = "low-ram-3mb")]
+static mut TX_DMA_POOL: [DmaPacketBuf; 4] = [const { DmaPacketBuf { data: [0u8; 2048] } }; 4];
 static mut TX_DESC_IN_USE: [bool; 16] = [false; 16];
 static mut TX_LAST_USED_IDX: u16 = 0;
 
@@ -878,7 +881,10 @@ pub fn virtio_net_tx_poll_completion(max_completions: usize) -> usize {
 // ---------------------------------------------------------------------------
 
 static VIRTIO_NET_RX_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+#[cfg(not(feature = "low-ram-3mb"))]
 static mut RX_DMA_POOL: [DmaPacketBuf; 16] = [const { DmaPacketBuf { data: [0u8; 2048] } }; 16];
+#[cfg(feature = "low-ram-3mb")]
+static mut RX_DMA_POOL: [DmaPacketBuf; 4] = [const { DmaPacketBuf { data: [0u8; 2048] } }; 4];
 static mut RX_LAST_USED_IDX: u16 = 0;
 
 /// Polls at most one completed RX descriptor from `RX_RING` (queue 0),

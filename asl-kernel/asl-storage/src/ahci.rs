@@ -189,3 +189,134 @@ impl AhciController {
         Ok(())
     }
 }
+
+
+/// Trait abstraksi pembacaan register MMIO AHCI (volatile read atau mock untuk host test).
+pub trait AhciMmioReader {
+    fn read_u32(&self, offset: usize) -> u32;
+}
+
+/// Selaras dengan `DeviceClassHint::AhciSata` (`0x01 / 0x06 / 0x01`) di `asl-driver-pci::discovery`.
+pub const fn is_ahci_controller(class_code: u8, subclass: u8, prog_if: u8) -> bool {
+    class_code == AHCI_PCI_CLASS_MASS_STORAGE
+        && subclass == AHCI_PCI_SUBCLASS_SATA
+        && prog_if == AHCI_PCI_PROG_IF_AHCI
+}
+
+impl AhciController {
+    /// Probing port AHCI secara aman melalui trait `AhciMmioReader` tanpa pointer mentah.
+    pub fn probe_ports(&mut self, mmio: &impl AhciMmioReader) -> StorageResult<usize> {
+        let pi = mmio.read_u32(0x0C);
+        let vs = mmio.read_u32(0x10);
+        self.ports_implemented_mask = pi;
+        self.version = vs;
+
+        let mut active_count = 0usize;
+        for i in 0..32usize {
+            if (pi & (1u32 << i)) == 0 {
+                self.ports[i] = HbaPort::empty();
+                continue;
+            }
+            let port_offset = 0x100 + (i * 0x80);
+            let ssts = mmio.read_u32(port_offset + 0x28);
+            let sig = mmio.read_u32(port_offset + 0x24);
+            let det = ssts & 0x0F;
+            let ipm = (ssts >> 8) & 0x0F;
+            let port_type = if det == 3 && ipm == 1 {
+                match sig {
+                    SATA_SIG_ATA => AhciPortType::Sata,
+                    SATA_SIG_ATAPI => AhciPortType::Satapi,
+                    SATA_SIG_SEMB => AhciPortType::Enclosure,
+                    SATA_SIG_PM => AhciPortType::PortMultiplier,
+                    _ => AhciPortType::None,
+                }
+            } else {
+                AhciPortType::None
+            };
+            self.ports[i] = HbaPort {
+                port_num: i as u8,
+                port_type,
+                base_addr: self.abar_mmio.wrapping_add(port_offset),
+                implemented: true,
+            };
+            if port_type != AhciPortType::None {
+                active_count += 1;
+            }
+        }
+        self.port_count = active_count;
+        Ok(active_count)
+    }
+}
+
+#[cfg(test)]
+mod rnd2_ahci_tests {
+    use super::*;
+
+    struct MockAhciMmio {
+        regs: [(usize, u32); 16],
+        len: usize,
+    }
+
+    impl MockAhciMmio {
+        fn new() -> Self {
+            Self {
+                regs: [(0, 0); 16],
+                len: 0,
+            }
+        }
+        fn set(&mut self, offset: usize, val: u32) {
+            self.regs[self.len] = (offset, val);
+            self.len += 1;
+        }
+    }
+
+    impl AhciMmioReader for MockAhciMmio {
+        fn read_u32(&self, offset: usize) -> u32 {
+            for i in 0..self.len {
+                if self.regs[i].0 == offset {
+                    return self.regs[i].1;
+                }
+            }
+            0
+        }
+    }
+
+    #[test]
+    fn test_is_ahci_controller_classification() {
+        assert!(is_ahci_controller(0x01, 0x06, 0x01));
+        assert!(!is_ahci_controller(0x01, 0x08, 0x02)); // NVMe
+        assert!(!is_ahci_controller(0x01, 0x04, 0x00)); // RAID
+    }
+
+    #[test]
+    fn test_probe_ports_with_mock_mmio() {
+        let mut mmio = MockAhciMmio::new();
+        // Ports 0, 1, 2 implemented (0b111), AHCI v1.3.1 (0x0001_0301)
+        mmio.set(0x0C, 0b111);
+        mmio.set(0x10, 0x0001_0301);
+
+        // Port 0: SATA drive active (DET=3, IPM=1)
+        mmio.set(0x100 + 0x28, 0x103);
+        mmio.set(0x100 + 0x24, SATA_SIG_ATA);
+
+        // Port 1: SATAPI drive active (DET=3, IPM=1)
+        mmio.set(0x180 + 0x28, 0x103);
+        mmio.set(0x180 + 0x24, SATA_SIG_ATAPI);
+
+        // Port 2: Implemented but no device present (DET=0)
+        mmio.set(0x200 + 0x28, 0x000);
+
+        let mut ctrl = AhciController::new();
+        ctrl.abar_mmio = 0xFEBF_0000;
+        let active = ctrl.probe_ports(&mmio).unwrap();
+
+        assert_eq!(ctrl.version, 0x0001_0301);
+        assert_eq!(ctrl.ports_implemented_mask, 0b111);
+        assert_eq!(active, 2);
+        assert_eq!(ctrl.port_count, 2);
+        assert_eq!(ctrl.ports[0].port_type, AhciPortType::Sata);
+        assert_eq!(ctrl.ports[1].port_type, AhciPortType::Satapi);
+        assert_eq!(ctrl.ports[2].port_type, AhciPortType::None);
+        assert!(ctrl.ports[2].implemented);
+    }
+}

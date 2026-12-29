@@ -165,6 +165,14 @@ extern "C" fn m3_3_custom_syscall_dispatcher(
             }
             len as i64
         }
+        3 => {
+            // Reserved for SYS_READ(fd, ptr, len) — MitraOS ABI contract
+            -3
+        }
+        8 => {
+            // SYS_GETPID() — canonical slot 8 (does not collide with SYS_READ = 3)
+            1
+        }
         4 => {
             // SYS_YIELD
             unsafe {
@@ -325,7 +333,7 @@ pub fn execute_m3_3_suite_with_alloc(alloc: &mut asl_memory::BuddyAllocator) {
         0x48, 0xc7, 0xc2, 0x0b, 0x00, 0x00, 0x00, // mov rdx, 11
         0x0f, 0x05,                               // syscall
         // SYS_GETPID()
-        0x48, 0xc7, 0xc0, 0x03, 0x00, 0x00, 0x00, // mov rax, 3 (SYS_GETPID)
+        0x48, 0xc7, 0xc0, 0x08, 0x00, 0x00, 0x00, // mov rax, 8 (SYS_GETPID)
         0x0f, 0x05,                               // syscall
         0x48, 0xc7, 0xc0, 0x01, 0x00, 0x00, 0x00, // mov rax, 1 (SYS_EXIT)
         0x48, 0x31, 0xff,                   // xor rdi, rdi

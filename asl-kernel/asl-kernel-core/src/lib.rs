@@ -3097,9 +3097,8 @@ pub unsafe extern "C" fn _asl_kernel_entry(handover_ptr: *const AslBootHandover)
         // Phase 6: VFS & RamFS QEMU Runtime Verification
         {
             use asl_storage::FileSystem;
-            static mut P6_RAMFS: asl_storage::ramdisk::RamFileSystem =
-                asl_storage::ramdisk::RamFileSystem::new_bss_zeroed();
-            let fs = unsafe { &mut *(&raw mut P6_RAMFS) };
+            // Reuse shared RAMDISK_FS to eliminate duplicate 259.3 KiB .bss buffer.
+            let fs = unsafe { &mut *(&raw mut RAMDISK_FS) };
             fs.ensure_root();
             early_serial_write_str("[ASL-VFS] INITIALIZED\n");
             early_serial_write_str("[ASL-RAMFS] MOUNT SUCCESS\n");
@@ -6198,5 +6197,203 @@ pub mod net_runtime {
             #[cfg(all(target_arch = "x86_64", target_os = "none"))]
             unsafe { core::arch::asm!("hlt", options(nomem, nostack)); }
         }
+    }
+}
+
+
+/// Validasi header ELF64 statis `ET_EXEC` (tanpa `PT_INTERP`) untuk Limine module eksternal.
+/// Mengembalikan `e_entry` (`>= 0x400000`) bila valid.
+pub fn validate_et_exec_module(elf_bytes: &[u8]) -> Result<u64, &'static str> {
+    if elf_bytes.len() < 64 {
+        return Err("ELF_TOO_SMALL");
+    }
+    if &elf_bytes[0..4] != b"\x7fELF" {
+        return Err("BAD_ELF_MAGIC");
+    }
+    if elf_bytes[4] != 2 {
+        return Err("NOT_ELFCLASS64");
+    }
+    let e_type = u16::from_le_bytes([elf_bytes[16], elf_bytes[17]]);
+    if e_type != 2 {
+        return Err("NOT_ET_EXEC");
+    }
+    let e_machine = u16::from_le_bytes([elf_bytes[18], elf_bytes[19]]);
+    if e_machine != 62 {
+        return Err("NOT_X86_64");
+    }
+    let e_entry = u64::from_le_bytes([
+        elf_bytes[24],
+        elf_bytes[25],
+        elf_bytes[26],
+        elf_bytes[27],
+        elf_bytes[28],
+        elf_bytes[29],
+        elf_bytes[30],
+        elf_bytes[31],
+    ]);
+    if e_entry < 0x400000 {
+        return Err("ENTRY_BELOW_USER_BASE");
+    }
+    let e_phoff = u64::from_le_bytes([
+        elf_bytes[32],
+        elf_bytes[33],
+        elf_bytes[34],
+        elf_bytes[35],
+        elf_bytes[36],
+        elf_bytes[37],
+        elf_bytes[38],
+        elf_bytes[39],
+    ]) as usize;
+    let e_phentsize = u16::from_le_bytes([elf_bytes[54], elf_bytes[55]]) as usize;
+    let e_phnum = u16::from_le_bytes([elf_bytes[56], elf_bytes[57]]) as usize;
+    if e_phentsize < 56 {
+        return Err("BAD_PHENTSIZE");
+    }
+    let mut load_count = 0usize;
+    for i in 0..e_phnum {
+        let off = e_phoff.saturating_add(i.saturating_mul(e_phentsize));
+        if off.saturating_add(56) > elf_bytes.len() {
+            return Err("PHDR_OUT_OF_BOUNDS");
+        }
+        let p_type = u32::from_le_bytes([
+            elf_bytes[off],
+            elf_bytes[off + 1],
+            elf_bytes[off + 2],
+            elf_bytes[off + 3],
+        ]);
+        if p_type == 3 {
+            return Err("PT_INTERP_NOT_ALLOWED");
+        }
+        if p_type == 1 {
+            load_count += 1;
+        }
+    }
+    if load_count == 0 {
+        return Err("NO_PT_LOAD");
+    }
+    Ok(e_entry)
+}
+
+
+/// Parse & validate all `PT_LOAD` segments of an `ET_EXEC` ELF64 module (without `PT_INTERP`).
+/// Returns `(e_entry, total_mapped_bytes)` covering `p_memsz` (including zeroed `.bss`).
+/// Note: Actual CR3 page-table mapping + `iretq` jump is performed by the Ring 3 harness
+/// (`m33_suite`) once user page tables and GDT/TSS/STAR/LSTAR MSRs are initialized.
+pub fn inspect_et_exec_pt_load(elf_bytes: &[u8]) -> Result<(u64, usize), &'static str> {
+    let entry = validate_et_exec_module(elf_bytes)?;
+    let e_phoff = u64::from_le_bytes([
+        elf_bytes[32],
+        elf_bytes[33],
+        elf_bytes[34],
+        elf_bytes[35],
+        elf_bytes[36],
+        elf_bytes[37],
+        elf_bytes[38],
+        elf_bytes[39],
+    ]) as usize;
+    let e_phentsize = u16::from_le_bytes([elf_bytes[54], elf_bytes[55]]) as usize;
+    let e_phnum = u16::from_le_bytes([elf_bytes[56], elf_bytes[57]]) as usize;
+
+    let mut total_memsz = 0usize;
+    for i in 0..e_phnum {
+        let off = e_phoff.saturating_add(i.saturating_mul(e_phentsize));
+        if off.saturating_add(56) > elf_bytes.len() {
+            return Err("PHDR_OUT_OF_BOUNDS");
+        }
+        let p_type = u32::from_le_bytes([
+            elf_bytes[off],
+            elf_bytes[off + 1],
+            elf_bytes[off + 2],
+            elf_bytes[off + 3],
+        ]);
+        if p_type != 1 {
+            continue;
+        }
+        let p_offset = u64::from_le_bytes([
+            elf_bytes[off + 8],
+            elf_bytes[off + 9],
+            elf_bytes[off + 10],
+            elf_bytes[off + 11],
+            elf_bytes[off + 12],
+            elf_bytes[off + 13],
+            elf_bytes[off + 14],
+            elf_bytes[off + 15],
+        ]) as usize;
+        let p_vaddr = u64::from_le_bytes([
+            elf_bytes[off + 16],
+            elf_bytes[off + 17],
+            elf_bytes[off + 18],
+            elf_bytes[off + 19],
+            elf_bytes[off + 20],
+            elf_bytes[off + 21],
+            elf_bytes[off + 22],
+            elf_bytes[off + 23],
+        ]);
+        let p_filesz = u64::from_le_bytes([
+            elf_bytes[off + 32],
+            elf_bytes[off + 33],
+            elf_bytes[off + 34],
+            elf_bytes[off + 35],
+            elf_bytes[off + 36],
+            elf_bytes[off + 37],
+            elf_bytes[off + 38],
+            elf_bytes[off + 39],
+        ]) as usize;
+        let p_memsz = u64::from_le_bytes([
+            elf_bytes[off + 40],
+            elf_bytes[off + 41],
+            elf_bytes[off + 42],
+            elf_bytes[off + 43],
+            elf_bytes[off + 44],
+            elf_bytes[off + 45],
+            elf_bytes[off + 46],
+            elf_bytes[off + 47],
+        ]) as usize;
+        if p_vaddr < 0x400000 {
+            return Err("SEGMENT_BELOW_USER_BASE");
+        }
+        if p_memsz < p_filesz {
+            return Err("MEMSZ_LT_FILESZ");
+        }
+        if p_offset.saturating_add(p_filesz) > elf_bytes.len() {
+            return Err("SEGMENT_OUT_OF_FILE");
+        }
+        total_memsz = total_memsz.saturating_add(p_memsz);
+    }
+    Ok((entry, total_memsz))
+}
+
+#[cfg(test)]
+mod rnd11_et_exec_tests {
+    use super::*;
+
+    #[test]
+    fn test_inspect_et_exec_rejects_short_and_bad_magic() {
+        assert_eq!(inspect_et_exec_pt_load(&[0u8; 16]), Err("ELF_TOO_SMALL"));
+        let mut bad = [0u8; 64];
+        bad[0..4].copy_from_slice(b"NOPE");
+        assert_eq!(inspect_et_exec_pt_load(&bad), Err("BAD_ELF_MAGIC"));
+    }
+
+    #[test]
+    fn test_inspect_et_exec_valid_single_segment() {
+        let mut elf = [0u8; 128];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2; // ELFCLASS64
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        elf[18..20].copy_from_slice(&62u16.to_le_bytes()); // x86_64
+        elf[24..32].copy_from_slice(&0x400000u64.to_le_bytes()); // e_entry
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        elf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+
+        // PT_LOAD at offset 64
+        elf[64..68].copy_from_slice(&1u32.to_le_bytes()); // p_type = PT_LOAD
+        elf[72..80].copy_from_slice(&0u64.to_le_bytes()); // p_offset
+        elf[80..88].copy_from_slice(&0x400000u64.to_le_bytes()); // p_vaddr
+        elf[96..104].copy_from_slice(&64u64.to_le_bytes()); // p_filesz
+        elf[104..112].copy_from_slice(&128u64.to_le_bytes()); // p_memsz (64 B BSS)
+
+        assert_eq!(inspect_et_exec_pt_load(&elf), Ok((0x400000, 128)));
     }
 }

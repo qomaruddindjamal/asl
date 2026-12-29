@@ -278,6 +278,9 @@ impl<'a> Vfs<'a> {
 
     /// Tulis seluruh `buf` ke berkas berdasarkan path (memotong ukuran lama).
     pub fn write_file(&mut self, path: &str, buf: &[u8]) -> VfsResult<usize> {
+        if path.as_bytes().contains(&0) {
+            return Err(VfsError::InvalidPath);
+        }
         let fs = self.root_fs.as_mut().ok_or(VfsError::NotFound)?;
         let node = fs.lookup(path)?;
         if node.node_type != VfsNodeType::File {

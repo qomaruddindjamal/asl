@@ -381,3 +381,102 @@ mod validation_tests {
         assert_eq!(dev.receive(&mut small), Err(NetError::BufferTooSmall));
     }
 }
+
+
+#[cfg(test)]
+mod rnd3_fuzz_and_reliability_tests {
+    use crate::arp::ArpPacket;
+    use crate::dhcp::DhcpClient;
+    use crate::dns::{DnsClient, DnsHeader};
+    use crate::icmp::IcmpPacket;
+    use crate::ipv4::{Ipv4Address, Ipv4Header};
+    use crate::tcp::{parse_tcp_segment, TcpHeader};
+    use crate::udp::UdpDatagram;
+    use crate::EthernetFrame;
+
+    fn run_all_parsers_no_panic(buf: &[u8]) {
+        let src = Ipv4Address([10, 0, 2, 15]);
+        let dst = Ipv4Address([10, 0, 2, 2]);
+        let _ = EthernetFrame::parse(buf);
+        let _ = ArpPacket::parse(buf);
+        let _ = Ipv4Header::parse(buf);
+        let _ = UdpDatagram::parse(src, dst, buf);
+        let _ = TcpHeader::parse(buf);
+        let _ = parse_tcp_segment(buf);
+        let _ = IcmpPacket::parse(buf);
+        let _ = DhcpClient::parse_reply(0x1234_5678, buf);
+        let _ = DnsHeader::parse(buf);
+        let _ = DnsClient::parse_a_response(0xABCD, buf);
+    }
+
+    #[test]
+    fn test_rnd3_parser_adversarial_fuzz_0_to_64_bytes() {
+        let patterns: [u8; 5] = [0x00, 0xFF, 0x55, 0xAA, 0xC0];
+        for &pat in &patterns {
+            let buf = [pat; 64];
+            for len in 0..=64usize {
+                run_all_parsers_no_panic(&buf[..len]);
+            }
+        }
+        // Deterministic LCG corpus (64 iterations)
+        let mut seed: u32 = 0xDEAD_BEEF;
+        let mut buf = [0u8; 64];
+        for _ in 0..64 {
+            for b in buf.iter_mut() {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                *b = (seed >> 24) as u8;
+            }
+            let len = (seed as usize) % 65;
+            run_all_parsers_no_panic(&buf[..len]);
+        }
+    }
+
+    #[test]
+    fn test_rnd3_udp_boundary_and_truncation() {
+        let src = Ipv4Address([10, 0, 2, 15]);
+        let dst = Ipv4Address([10, 0, 2, 2]);
+        // len < 8 must fail
+        assert!(UdpDatagram::parse(src, dst, &[0u8; 7]).is_err());
+        // Declared length (100) > actual slice length (8) must fail
+        let bad = [0x00, 0x35, 0xC0, 0x00, 0x00, 0x64, 0x00, 0x00];
+        assert!(UdpDatagram::parse(src, dst, &bad).is_err());
+    }
+
+    #[test]
+    fn test_rnd3_icmp_echo_context_rejection() {
+        // Truncated ICMP (< 8 bytes)
+        assert!(IcmpPacket::parse(&[8u8, 0, 0, 0]).is_err());
+        // Valid 8-byte Echo Reply header with id=0x1234, seq=0x0007 and valid checksum
+        let mut raw = [0u8, 0, 0, 0, 0x12, 0x34, 0x00, 0x07];
+        let csum = crate::internet_checksum(&raw);
+        raw[2..4].copy_from_slice(&csum.to_be_bytes());
+        let pkt = IcmpPacket::parse(&raw).unwrap();
+        assert_eq!(pkt.msg_type, 0);
+        assert_ne!(pkt.identifier, 0x9999);
+        assert_ne!(pkt.sequence, 0x0008);
+    }
+
+    #[test]
+    fn test_rnd3_dhcp_xid_mismatch_and_short_reply() {
+        let short = [0u8; 16];
+        assert!(DhcpClient::parse_reply(0x1122_3344, &short).is_err());
+        let mut pkt = [0u8; 244];
+        pkt[0] = 2; // BOOTREPLY
+        pkt[4..8].copy_from_slice(&0xAABB_CCDDu32.to_be_bytes());
+        assert!(DhcpClient::parse_reply(0x1122_3344, &pkt).is_err());
+    }
+
+    #[test]
+    fn test_rnd3_dns_pointer_loop_and_txid_mismatch() {
+        // Header with txid=0x1234, QR=1 (response), qdcount=1, ancount=1, and self-loop pointer at 0x0C
+        let pkt = [
+            0x12, 0x34, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+            0xC0, 0x0C, // self-referencing compression pointer loop
+            0x00, 0x01, 0x00, 0x01,
+        ];
+        // Wrong TXID rejected
+        assert!(DnsClient::parse_a_response(0x9999, &pkt).is_err());
+        // Pointer loop must terminate and fail safely
+        assert!(DnsClient::parse_a_response(0x1234, &pkt).is_err());
+    }
+}

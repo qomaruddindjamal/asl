@@ -6,5 +6,6 @@ authors = ["ASL Core Avionics Team"]
 description = "Unified Neural Driver Interface (UNDI) for NPU/TPU Accelerators"
 
 [dependencies]
+asl-hal = { path = "../asl-hal" }
 asl-memory = { path = "../asl-memory" }
 asl-cctv-dma = { path = "../asl-cctv-dma" }

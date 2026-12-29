@@ -6,7 +6,7 @@
 > - **v1.0.3** — Previously released ([GitHub Release](https://github.com/qomaruddindjamal/asl/releases/tag/v1.0.3)).
 > - **v1.0.4** — Latest publicly verified release on `main` ([GitHub Release](https://github.com/qomaruddindjamal/asl/releases/tag/v1.0.4)).
 > - **v1.0.5** — Pending release / baseline (`feat/v1.0.5-priority1` @ `889378c`, tag lokal `v1.0.5`).
-> - **v1.0.6** — **Release Candidate (`RELEASE CONDITIONAL`)** — belum dipublikasikan ke GitHub.
+> - **v1.0.6** — **Release Candidate.
 
 ---
 
@@ -67,6 +67,6 @@ cargo build --package asl-kernel-bin --target x86_64-unknown-none --release
 - **Ring 3 Live Jump:** `/apps/hello-userspace` is validated via `LimineModuleRequest`; live `iretq` transition at `0x400000` is deferred to `v1.0.7`.
 - **Network:** No IPv4 fragmentation/reassembly or full RFC 9293 TCP congestion/window scaling.
 
-## GitHub Release Assets (Planned — Pending Publication Approval)
+## Release Assets (Planned — Pending Publication Approval)
 Binary assets and verification screenshots (`asl-core-kernel.iso`, `asl-kernel` ELF, `SHA256SUMS.txt`, `RELEASE_NOTES_V1.0.6.md`, `ASL_V1.0.6_BOOT_SUCCESS.png`, `ASL_V1.0.6_SHELL_RUNTIME.png`, `ASL_V1.0.6_SERIAL_VERIFICATION.png`) will be published under the GitHub Release **Assets** section after explicit approval.
 

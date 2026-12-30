@@ -4,3 +4,23 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+
+[[test]]
+name = "protocol_peer_integration"
+path = "validation/protocol_peer_integration.rs"
+
+[[test]]
+name = "tcp_deterministic_reliability"
+path = "validation/tcp_deterministic_reliability.rs"
+
+[[test]]
+name = "virtio_ring_invariants"
+path = "validation/virtio_ring_invariants.rs"
+
+[[test]]
+name = "virtio_ring_lifecycle"
+path = "validation/virtio_ring_lifecycle.rs"
+
+[[test]]
+name = "virtio_tx_queue_safety"
+path = "validation/virtio_tx_queue_safety.rs"

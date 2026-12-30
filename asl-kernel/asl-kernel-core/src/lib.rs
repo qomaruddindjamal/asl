@@ -24,6 +24,9 @@ use asl_security_vault::{MemoryWindow, PartitionAccessRights, SpatialPartitionMa
 // -----------------------------------------------------------------------------
 
 #[cfg(target_arch = "x86_64")]
+mod m33_suite;
+
+#[cfg(target_arch = "x86_64")]
 const COM1_PORT: u16 = 0x3F8;
 
 #[cfg(target_arch = "x86_64")]
@@ -240,7 +243,7 @@ impl FbConsole {
                 }
                 let glyph_idx = c as usize;
                 let glyph_offset = glyph_idx * 16;
-                let glyph = &BUILTIN_FONT_8X16[glyph_offset..glyph_offset + 16];
+                let glyph = &ASL_FONT_REGULAR_8X16[glyph_offset..glyph_offset + 16];
 
                 let stride_u32 = self.pitch_bytes / 4;
                 let ptr = self.base as *mut u32;
@@ -884,7 +887,7 @@ pub fn asl_fault_notifier(ctx: &asl_hal::x86_fault::ExceptionContext) {
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     let s_bottom = core::ptr::addr_of!(_asl_stack_bottom) as *const u8 as u64;
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-    let stack_overflow_hit = classify_stack_overflow(ctx.cr2, ctx.rsp, s_bottom);
+    let stack_overflow_hit = (ctx.cs & 3) == 0 && classify_stack_overflow(ctx.cr2, ctx.rsp, s_bottom);
     #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
     let stack_overflow_hit = false;
     if stack_overflow_hit {
@@ -977,6 +980,9 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
         asl_kernel_core_secondary::safe::REASON_KERNEL_PANIC,
         1,
     );
+    if cetak_konteks {
+        try_persist_primary_failed_and_reset();
+    }
     // Memasuki Safe Fallback Loop tanpa restart liar
     loop {
         core::hint::spin_loop();
@@ -1277,37 +1283,371 @@ unsafe fn gambar_penanda_kursor(nyala: bool) {
     if !(*fb).is_available() || KURSOR_SEL.0 + char_width > (*fb).width {
         return;
     }
-    let titik = ((*fb).cursor_x, (*fb).cursor_y);
-    let warna = (*fb).fg_color;
-    (*fb).cursor_x = KURSOR_SEL.0;
-    (*fb).cursor_y = KURSOR_SEL.1;
-    (*fb).set_fg_color(0x0000FF00); // Hijau, sama seperti prompt
-    let glif = if nyala {
-        asl_cockpit_shell::CURSOR_IDLE_GLYPH
-    } else {
-        b' '
-    };
-    (*fb).draw_char(glif);
-    (*fb).cursor_x = titik.0;
-    (*fb).cursor_y = titik.1;
-    (*fb).set_fg_color(warna);
+    // V107-SHELL-EDITABLE-CURSOR-005: Draw cursor as a non-destructive underline overlay
+    // on the bottom 2 rows of the cell so characters underneath are NEVER overwritten or erased.
+    let char_height = 16 * (*fb).scale;
+    let color: u32 = if nyala { 0x0000FF00 } else { 0x00000000 };
+    if KURSOR_SEL.1 + char_height <= (*fb).height {
+        let base = (*fb).base as *mut u8;
+        let pitch = (*fb).pitch_bytes;
+        let y_start = KURSOR_SEL.1 + char_height.saturating_sub(2 * (*fb).scale);
+        let y_end = KURSOR_SEL.1 + char_height;
+        let mut y = y_start;
+        while y < y_end {
+            let mut x = KURSOR_SEL.0;
+            let x_end = KURSOR_SEL.0 + char_width;
+            while x < x_end {
+                let ptr = base.add(y * pitch + x * 4) as *mut u32;
+                core::ptr::write_volatile(ptr, color);
+                x += 1;
+            }
+            y += 1;
+        }
+    }
 }
 
 /// Cetak prompt berposisi ke kedua penampil lalu catat titik tulis sebagai sel
 /// penanda kursor (F1 menyusun teksnya, F5 menjadikannya tempat berkedip).
 #[inline(never)]
+fn write_u64_out(out: &DualOut, mut v: u64) {
+    let mut buf = [0u8; 20];
+    let mut pos = 20usize;
+    if v == 0 {
+        out.text("0");
+        return;
+    }
+    while v > 0 && pos > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    if let Ok(s) = core::str::from_utf8(&buf[pos..]) {
+        out.text(s);
+    }
+}
+
+fn rfc1071_checksum(data: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    let mut i = 0;
+    while i + 1 < data.len() {
+        sum = sum.wrapping_add(u16::from_be_bytes([data[i], data[i + 1]]) as u32);
+        i += 2;
+    }
+    if i < data.len() {
+        sum = sum.wrapping_add((data[i] as u32) << 8);
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+fn write_ipv4_out(out: &DualOut, ip: [u8; 4]) {
+    let mut i = 0;
+    while i < 4 {
+        if i > 0 {
+            out.text(".");
+        }
+        write_u64_out(out, ip[i] as u64);
+        i += 1;
+    }
+}
+
+/// V107-NET-HARDEN-001 Phase N.2: Minimal Cockpit Shell ICMP ping command.
+/// Supports `ping <IPv4>`, `ping -c <N> <IPv4>`, and `ping -t <IPv4>` with
+/// `CTRL+X` (0x18) / `CTRL+C` (0x03) cancellation and O(1) bounded memory.
+unsafe fn run_shell_ping(
+    args: &str,
+    out: &DualOut,
+    keyboard: &mut asl_driver_ps2_keyboard::Ps2Keyboard,
+) {
+    let cmd = match asl_net::icmp::parse_ping_command(args) {
+        Ok(c) => c,
+        Err(msg) => {
+            out.text("ping: ");
+            out.text(msg);
+            out.text("\nusage: ping [-c N | -t] <IPv4>\n");
+            return;
+        }
+    };
+
+    if !virtio_net_boot::virtio_net_is_ready() {
+        out.text("ping: VirtIO-Net interface not ready\n");
+        return;
+    }
+    let src_mac = match virtio_net_boot::virtio_net_mac() {
+        Some(m) => m,
+        None => {
+            out.text("ping: NIC MAC address unavailable\n");
+            return;
+        }
+    };
+
+    const SRC_IP: [u8; 4] = [10, 0, 2, 15];
+    const GW_IP: [u8; 4] = [10, 0, 2, 2];
+    const PING_ID: u16 = 0xA510;
+
+    // Resolve next-hop MAC via ARP (direct if same /24, otherwise gateway 10.0.2.2).
+    let next_hop_ip = if cmd.target_ip[0] == SRC_IP[0]
+        && cmd.target_ip[1] == SRC_IP[1]
+        && cmd.target_ip[2] == SRC_IP[2]
+    {
+        cmd.target_ip
+    } else {
+        GW_IP
+    };
+
+    let mut dst_mac: Option<[u8; 6]> = None;
+    let mut tx_ok: u64 = 0;
+    let mut tx_err: u64 = 0;
+    let mut rx_count: u64 = 0;
+    let mut arp_req_frame = [0u8; 42];
+    let arp_ok = asl_net::arp::build_arp_request_frame(src_mac, SRC_IP, next_hop_ip, &mut arp_req_frame);
+    let mut rx_buf = [0u8; 1600];
+
+    if arp_ok {
+        let mut attempt = 0;
+        while attempt < 3 && dst_mac.is_none() {
+            match virtio_net_boot::virtio_net_tx_submit(&arp_req_frame) { Ok(_) => tx_ok += 1, Err(_) => tx_err += 1 }
+            let _ = virtio_net_boot::virtio_net_tx_poll_completion(4);
+            let mut spins: u32 = 0;
+            while spins < 250_000 {
+                if let Some(b) = keyboard.poll_hardware() {
+                    if asl_net::icmp::is_ping_stop_byte(b) {
+                        out.text("^C\n");
+                        return;
+                    }
+                }
+                if let Some(n) = virtio_net_boot::virtio_net_rx_poll(&mut rx_buf) {
+                    rx_count += 1;
+                    if n >= 42 {
+                        let eth_type = u16::from_be_bytes([rx_buf[12], rx_buf[13]]);
+                        if eth_type == 0x0806 {
+                            if let Ok(arp) = asl_net::arp::ArpPacket::parse(&rx_buf[14..n]) {
+                                if arp.operation == asl_net::arp::ARP_OP_REPLY
+                                    && arp.sender_ip == next_hop_ip
+                                {
+                                    dst_mac = Some(arp.sender_mac.0);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                core::hint::spin_loop();
+                spins += 1;
+            }
+            attempt += 1;
+        }
+    }
+
+    let dst_mac = match dst_mac {
+        Some(m) => m,
+        None => {
+            let (rx_used, rx_last) = virtio_net_boot::virtio_net_rx_indices();
+            let (tx_avail, tx_used) = virtio_net_boot::virtio_net_tx_indices();
+            out.text("[ASL-NET-DIAG] ARP_FAIL tx_avail=");
+            write_u64_out(out, tx_avail as u64);
+            out.text(" tx_used=");
+            write_u64_out(out, tx_used as u64);
+            out.text(" tx_ok=");
+            write_u64_out(out, tx_ok);
+            out.text(" tx_err=");
+            write_u64_out(out, tx_err);
+            out.text(" rx_used_idx=");
+            write_u64_out(out, rx_used as u64);
+            out.text(" rx_last_used_idx=");
+            write_u64_out(out, rx_last as u64);
+            out.text(" rx_count=");
+            write_u64_out(out, rx_count);
+            out.text("\n");
+            out.text("ping: ARP resolution failed for ");
+            write_ipv4_out(out, next_hop_ip);
+            out.text("\n");
+            return;
+        }
+    };
+
+    out.text("PING ");
+    write_ipv4_out(out, cmd.target_ip);
+    out.text(" (from 10.0.2.15) via ");
+    write_ipv4_out(out, next_hop_ip);
+    if matches!(cmd.mode, asl_net::icmp::PingMode::Continuous) {
+        out.text(" [CTRL+X or CTRL+C to stop]");
+    }
+    out.text("\n");
+
+    let mut stats = asl_net::icmp::PingStats::default();
+    let mut seq: u16 = 1;
+    let max_count: Option<u32> = match cmd.mode {
+        asl_net::icmp::PingMode::Count(n) => Some(n),
+        asl_net::icmp::PingMode::Continuous => None,
+    };
+    let mut stopped = false;
+
+    loop {
+        if let Some(limit) = max_count {
+            if stats.transmitted >= limit as u64 {
+                break;
+            }
+        }
+        if let Some(b) = keyboard.poll_hardware() {
+            if asl_net::icmp::is_ping_stop_byte(b) {
+                stopped = true;
+                break;
+            }
+        }
+
+        // Build Ethernet (14) + IPv4 (20) + ICMP Echo Request (8 + 8 payload) = 50 bytes.
+        let mut frame = [0u8; 64];
+        // Ethernet header
+        frame[0..6].copy_from_slice(&dst_mac);
+        frame[6..12].copy_from_slice(&src_mac);
+        frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        // ICMP payload (8 bytes)
+        let payload: [u8; 8] = *b"ASL-PING";
+        let icmp_len: usize = 8 + payload.len();
+        let ip_total_len: u16 = (20 + icmp_len) as u16;
+        // IPv4 header
+        frame[14] = 0x45; // version 4, IHL 5
+        frame[15] = 0x00;
+        frame[16..18].copy_from_slice(&ip_total_len.to_be_bytes());
+        frame[18..20].copy_from_slice(&seq.to_be_bytes()); // identification
+        frame[20..22].copy_from_slice(&0x0000u16.to_be_bytes()); // flags/frag
+        frame[22] = 64; // TTL
+        frame[23] = 1; // protocol = ICMP
+        frame[24..26].copy_from_slice(&0u16.to_be_bytes()); // checksum placeholder
+        frame[26..30].copy_from_slice(&SRC_IP);
+        frame[30..34].copy_from_slice(&cmd.target_ip);
+        let ip_cksum = rfc1071_checksum(&frame[14..34]);
+        frame[24..26].copy_from_slice(&ip_cksum.to_be_bytes());
+        // ICMP Echo Request header + payload
+        frame[34] = 8; // type: Echo Request
+        frame[35] = 0; // code
+        frame[36..38].copy_from_slice(&0u16.to_be_bytes()); // checksum placeholder
+        frame[38..40].copy_from_slice(&PING_ID.to_be_bytes());
+        frame[40..42].copy_from_slice(&seq.to_be_bytes());
+        frame[42..50].copy_from_slice(&payload);
+        let icmp_cksum = rfc1071_checksum(&frame[34..50]);
+        frame[36..38].copy_from_slice(&icmp_cksum.to_be_bytes());
+
+        stats.record_tx();
+        let _ = virtio_net_boot::virtio_net_tx_submit(&frame[..50]);
+        let _ = virtio_net_boot::virtio_net_tx_poll_completion(4);
+
+        let mut got_reply = false;
+        let mut reply_ttl: u8 = 0;
+        let mut spins: u32 = 0;
+        while spins < 500_000 {
+            if let Some(b) = keyboard.poll_hardware() {
+                if asl_net::icmp::is_ping_stop_byte(b) {
+                    stopped = true;
+                    break;
+                }
+            }
+            if let Some(n) = virtio_net_boot::virtio_net_rx_poll(&mut rx_buf) {
+                if n >= 42 {
+                    let eth_type = u16::from_be_bytes([rx_buf[12], rx_buf[13]]);
+                    if eth_type == 0x0800 && (rx_buf[14] >> 4) == 4 {
+                        let ihl = ((rx_buf[14] & 0x0F) as usize) * 4;
+                        if ihl >= 20 && 14 + ihl + 8 <= n && rx_buf[23] == 1 {
+                            let src_match = rx_buf[26..30] == cmd.target_ip;
+                            let icmp_off = 14 + ihl;
+                            let icmp_type = rx_buf[icmp_off];
+                            let icmp_code = rx_buf[icmp_off + 1];
+                            let r_id = u16::from_be_bytes([rx_buf[icmp_off + 4], rx_buf[icmp_off + 5]]);
+                            let r_seq = u16::from_be_bytes([rx_buf[icmp_off + 6], rx_buf[icmp_off + 7]]);
+                            if src_match && icmp_type == 0 && icmp_code == 0 && r_id == PING_ID && r_seq == seq {
+                                got_reply = true;
+                                reply_ttl = rx_buf[22];
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            core::hint::spin_loop();
+            spins += 1;
+        }
+
+        if got_reply {
+            let approx_ms = (spins / 50_000) as u64;
+            stats.record_rx(approx_ms);
+            out.text("Reply from ");
+            write_ipv4_out(out, cmd.target_ip);
+            out.text(": seq=");
+            write_u64_out(out, seq as u64);
+            out.text(" ttl=");
+            write_u64_out(out, reply_ttl as u64);
+            out.text("\n");
+        } else if !stopped {
+            out.text("Request timed out for seq=");
+            write_u64_out(out, seq as u64);
+            out.text("\n");
+        }
+
+        if stopped {
+            out.text("^C\n");
+            break;
+        }
+
+        seq = seq.wrapping_add(1);
+        // Short cooperative delay between probes while listening for CTRL+X / CTRL+C.
+        let mut gap: u32 = 0;
+        while gap < 100_000 {
+            if let Some(b) = keyboard.poll_hardware() {
+                if asl_net::icmp::is_ping_stop_byte(b) {
+                    stopped = true;
+                    break;
+                }
+            }
+            core::hint::spin_loop();
+            gap += 1;
+        }
+        if stopped {
+            out.text("^C\n");
+            break;
+        }
+    }
+
+    out.text("--- ");
+    write_ipv4_out(out, cmd.target_ip);
+    out.text(" ping statistics ---\n");
+    write_u64_out(out, stats.transmitted);
+    out.text(" packets transmitted, ");
+    write_u64_out(out, stats.received);
+    out.text(" received, ");
+    write_u64_out(out, stats.loss_percent() as u64);
+    out.text("% packet loss\n");
+}
+
 unsafe fn cetak_prompt(cwd: &ShellCwd, buf: &mut [u8]) {
     let panjang = asl_cockpit_shell::SHELL_PROMPT_FIXED_LEN + asl_storage::vfs::MAX_PATH_LEN;
     if buf.len() < panjang {
         return;
     }
-    let prompt = cwd.prompt(buf);
+    let raw_prompt = cwd.prompt(buf);
+    // V107-SHELL-PROMPT-001B: Render canonical "ASL-KERNEL>_" at root (no space, no '/', no trailing space)
+    // and blink the single '_' cell in place while preserving SHELL_PROMPT* constants and unit tests.
+    let prompt = if raw_prompt == asl_cockpit_shell::SHELL_PROMPT {
+        "ASL-KERNEL>_"
+    } else {
+        raw_prompt
+    };
     early_serial_write_str(prompt);
     let fb = core::ptr::addr_of_mut!(FB_CONSOLE);
     (*fb).set_fg_color(0x0000FF00); // Green
     (*fb).write_str(prompt);
     (*fb).set_fg_color(0x00FFFFFF);
     catat_sel_kursor();
+    let char_width = 8 * (*fb).scale;
+    if prompt.ends_with("_") && KURSOR_SEL.0 >= char_width {
+        KURSOR_SEL.0 -= char_width;
+        (*fb).cursor_x = KURSOR_SEL.0;
+    } else if prompt.ends_with("_ ") && KURSOR_SEL.0 >= 2 * char_width {
+        KURSOR_SEL.0 -= 2 * char_width;
+        (*fb).cursor_x = KURSOR_SEL.0;
+    }
 }
 
 /// `true` selama mode berpanduan masih menunggu baris (F5).
@@ -1321,10 +1661,11 @@ unsafe fn pemandu_aktif() -> bool {
 #[inline(never)]
 unsafe fn gema_hapus(fb: &mut FbConsole) {
     early_serial_write_str("\x08 \x08");
-    if fb.cursor_x >= 8 {
-        fb.cursor_x -= 8;
+    let cw = 8 * fb.scale;
+    if fb.cursor_x >= cw {
+        fb.cursor_x -= cw;
         fb.draw_char(b' ');
-        fb.cursor_x -= 8;
+        fb.cursor_x -= cw;
     }
 }
 
@@ -2238,6 +2579,41 @@ pub unsafe extern "C" fn _asl_kernel_entry(handover_ptr: *const AslBootHandover)
                     early_serial_write_str(
                         "[ASL-CORE] M4: Buddy Allocator & Heap Memory Subsystem Initialized.\n",
                     );
+                    if let Some((mod_ptr, mod_len)) = get_limine_module_elf() {
+                        let slice = unsafe { core::slice::from_raw_parts(mod_ptr, mod_len) };
+                        if validate_et_exec_module(slice).is_ok() {
+                            early_serial_write_str(
+                                "[ASL-RING3] EXTERNAL ELF HANDOFF VERIFIED (M4 READY)\n",
+                            );
+                            match m33_suite::validate_et_exec_ptload(slice) {
+                                Ok(seg) => {
+                                    early_serial_write_str("[ASL-RING3] PT_LOAD VALIDATED entry=0x");
+                                    early_serial_write_hex64(seg.entry_vaddr);
+                                    early_serial_write_str(" vaddr=0x");
+                                    early_serial_write_hex64(seg.p_vaddr);
+                                    early_serial_write_str("\n");
+                                    match m33_suite::stage_external_elf_ring3(slice, &mut kernel.memory_allocator, (*handover_ptr).kernel_virtual_base, (*handover_ptr).kernel_physical_base) {
+                                        Ok(staged) => {
+                                            #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+                                            {
+                                                let _ = m33_suite::invoke_ring3_and_wait_exit(staged.entry_vaddr);
+                                            }
+                                        }
+                                        Err(err) => {
+                                            early_serial_write_str("[ASL-RING3] STAGE FAILED: ");
+                                            early_serial_write_str(err);
+                                            early_serial_write_str("\n");
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    early_serial_write_str("[ASL-RING3] PT_LOAD REJECTED: ");
+                                    early_serial_write_str(e);
+                                    early_serial_write_str("\n");
+                                }
+                            }
+                        }
+                    }
 
                     // Guard page non-present tepat di bawah stack 512KB (setelah allocator siap)
                     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
@@ -2410,7 +2786,7 @@ pub unsafe extern "C" fn _asl_kernel_entry(handover_ptr: *const AslBootHandover)
             (*vga).set_color(0x0F);
             (*vga).write_str("CPU architecture detected: ");
             (*vga).write_str(trimmed_brand);
-            (*vga).write_str(" | CPU Load: ");
+            (*vga).write_str(" | Partition Slot: ");
             (*vga).write_u64(cpu_load_pct);
             (*vga).write_str("%\n");
 
@@ -2419,7 +2795,7 @@ pub unsafe extern "C" fn _asl_kernel_entry(handover_ptr: *const AslBootHandover)
             (*fb).set_fg_color(0x00FFFFFF);
             (*fb).write_str("CPU architecture detected: ");
             (*fb).write_str(trimmed_brand);
-            (*fb).write_str(" | CPU Load: ");
+            (*fb).write_str(" | Partition Slot: ");
             (*fb).write_u64(cpu_load_pct);
             (*fb).write_str("%\n");
         }
@@ -2486,7 +2862,7 @@ pub unsafe extern "C" fn _asl_kernel_entry(handover_ptr: *const AslBootHandover)
 
         early_serial_write_str("   [ OK ] CPU architecture detected: ");
         early_serial_write_str(trimmed_brand);
-        early_serial_write_str(" | CPU Load: ");
+        early_serial_write_str(" | Partition Slot: ");
         early_serial_write_u64(cpu_load_pct);
         early_serial_write_str("%\n");
     }
@@ -2854,6 +3230,308 @@ pub unsafe extern "C" fn _asl_kernel_entry(handover_ptr: *const AslBootHandover)
         for dev in &pci_devices[..pci_count] {
             let _ = hw_inv.insert_from_descriptor(dev);
         }
+        for dev in &pci_devices[..pci_count] {
+            if dev.class_code == 0x01 && dev.subclass == 0x06 && dev.prog_if == 0x01 {
+                early_serial_write_str("[ASL-AHCI] FOUND class=01 subclass=06 progif=01 ");
+                early_serial_write_str("bus="); early_serial_write_u64(dev.address.bus as u64);
+                early_serial_write_str(" dev="); early_serial_write_u64(dev.address.device as u64);
+                early_serial_write_str(" fn="); early_serial_write_u64(dev.address.function as u64);
+                early_serial_write_str(" vid="); early_serial_write_u64(dev.vendor_id as u64);
+                early_serial_write_str(" did="); early_serial_write_u64(dev.device_id as u64);
+                early_serial_write_str(" bar5="); early_serial_write_u64(dev.bars[5].raw_value as u64);
+                early_serial_write_str("\n");
+                #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+                if dev.address.bus == 0 && dev.address.device == 3 && dev.address.function == 0 {
+                    let bar5_raw = dev.bars[5].raw_value;
+                    if bar5_raw != 0 && (bar5_raw & 0x07) == 0 && (bar5_raw & 0xFFF) == 0 {
+                        let mmio_virt: u64 = 0xFFFF_9000_0001_0000;
+                        let mmio_phys: u64 = bar5_raw as u64;
+                        let mut ahci_space = asl_memory::AddressSpace::from_pml4_phys(
+                            unsafe { asl_memory::read_cr3() } & asl_memory::PHYSICAL_ADDRESS_MASK,
+                            HHDM_OFFSET as u64,
+                        );
+                        let flags = asl_memory::PageTableFlags::PRESENT
+                            .union(asl_memory::PageTableFlags::WRITABLE)
+                            .union(asl_memory::PageTableFlags::CACHE_DISABLE)
+                            .union(asl_memory::PageTableFlags::WRITE_THROUGH)
+                            .union(asl_memory::PageTableFlags::NO_EXECUTE);
+                        if unsafe { ahci_space.map_page(mmio_virt, mmio_phys, flags, || kernel.memory_allocator.allocate_pages(0)) }.is_ok() {
+                            let cap  = unsafe { core::ptr::read_volatile((mmio_virt + 0x00) as *const u32) };
+                            let ghc  = unsafe { core::ptr::read_volatile((mmio_virt + 0x04) as *const u32) };
+                            let pi   = unsafe { core::ptr::read_volatile((mmio_virt + 0x0C) as *const u32) };
+                            let vs   = unsafe { core::ptr::read_volatile((mmio_virt + 0x10) as *const u32) };
+                            let cap2 = unsafe { core::ptr::read_volatile((mmio_virt + 0x24) as *const u32) };
+                            early_serial_write_str("[ASL-AHCI-D3] MMIO MAPPED virt=0xFFFF900000010000 phys=");
+                            early_serial_write_u64(mmio_phys);
+                            early_serial_write_str("\n[ASL-AHCI-D3] CAP="); early_serial_write_u64(cap as u64);
+                            early_serial_write_str(" GHC="); early_serial_write_u64(ghc as u64);
+                            early_serial_write_str(" PI="); early_serial_write_u64(pi as u64);
+                            early_serial_write_str(" VS="); early_serial_write_u64(vs as u64);
+                            early_serial_write_str(" CAP2="); early_serial_write_u64(cap2 as u64);
+                            early_serial_write_str("\n");
+                            if (pi & 1) != 0 {
+                                let p0 = mmio_virt + 0x100;
+                                let px_clb  = unsafe { core::ptr::read_volatile((p0 + 0x00) as *const u32) };
+                                let px_clbu = unsafe { core::ptr::read_volatile((p0 + 0x04) as *const u32) };
+                                let px_fb   = unsafe { core::ptr::read_volatile((p0 + 0x08) as *const u32) };
+                                let px_fbu  = unsafe { core::ptr::read_volatile((p0 + 0x0C) as *const u32) };
+                                let px_is   = unsafe { core::ptr::read_volatile((p0 + 0x10) as *const u32) };
+                                let px_cmd  = unsafe { core::ptr::read_volatile((p0 + 0x18) as *const u32) };
+                                let px_tfd  = unsafe { core::ptr::read_volatile((p0 + 0x20) as *const u32) };
+                                let px_sig  = unsafe { core::ptr::read_volatile((p0 + 0x24) as *const u32) };
+                                let px_ssts = unsafe { core::ptr::read_volatile((p0 + 0x28) as *const u32) };
+                                let px_sctl = unsafe { core::ptr::read_volatile((p0 + 0x2C) as *const u32) };
+                                let px_serr = unsafe { core::ptr::read_volatile((p0 + 0x30) as *const u32) };
+                                let px_sact = unsafe { core::ptr::read_volatile((p0 + 0x34) as *const u32) };
+                                let px_ci   = unsafe { core::ptr::read_volatile((p0 + 0x38) as *const u32) };
+                                early_serial_write_str("[ASL-AHCI-D4] P0 CLB="); early_serial_write_u64(px_clb as u64);
+                                early_serial_write_str(" CLBU="); early_serial_write_u64(px_clbu as u64);
+                                early_serial_write_str(" FB="); early_serial_write_u64(px_fb as u64);
+                                early_serial_write_str(" FBU="); early_serial_write_u64(px_fbu as u64);
+                                early_serial_write_str("\n[ASL-AHCI-D4] P0 IS="); early_serial_write_u64(px_is as u64);
+                                early_serial_write_str(" CMD="); early_serial_write_u64(px_cmd as u64);
+                                early_serial_write_str(" TFD="); early_serial_write_u64(px_tfd as u64);
+                                early_serial_write_str(" SIG="); early_serial_write_u64(px_sig as u64);
+                                early_serial_write_str("\n[ASL-AHCI-D4] P0 SSTS="); early_serial_write_u64(px_ssts as u64);
+                                early_serial_write_str(" SCTL="); early_serial_write_u64(px_sctl as u64);
+                                early_serial_write_str(" SERR="); early_serial_write_u64(px_serr as u64);
+                                early_serial_write_str(" SACT="); early_serial_write_u64(px_sact as u64);
+                                early_serial_write_str(" CI="); early_serial_write_u64(px_ci as u64);
+                                early_serial_write_str("\n");
+                            }
+                            // V107-STOR-AHCI-001 (Phase E): Live ATA IDENTIFY DEVICE (0xEC) via AHCI DMA
+                            if (pi & 1) != 0 {
+                                let p0 = mmio_virt + 0x100;
+                                let sig = unsafe { core::ptr::read_volatile((p0 + 0x24) as *const u32) };
+                                let ssts = unsafe { core::ptr::read_volatile((p0 + 0x28) as *const u32) };
+                                if sig == asl_storage::ahci::SATA_SIG_ATA && (ssts & 0x0F) == 3 {
+                                    if let Some(dma_phys) = kernel.memory_allocator.allocate_pages(0) {
+                                        let dma_virt = (HHDM_OFFSET as u64) + dma_phys;
+                                        unsafe { core::ptr::write_bytes(dma_virt as *mut u8, 0, 4096); }
+                                        let clb_phys = dma_phys + 0x000;
+                                        let fb_phys  = dma_phys + 0x400;
+                                        let ctba_phys = dma_phys + 0x500;
+                                        let buf_phys = dma_phys + 0x600;
+                                        let clb_virt = dma_virt + 0x000;
+                                        let ctba_virt = dma_virt + 0x500;
+                                        let buf_virt = dma_virt + 0x600;
+                                        if asl_storage::ahci::validate_ahci_dma_layout(clb_phys, fb_phys, ctba_phys, buf_phys, 512).is_ok() {
+                                            // Stop command engine (ST=0, wait CR=0, FRE=0, wait FR=0)
+                                            let cmd_reg = (p0 + 0x18) as *mut u32;
+                                            let mut cmd = unsafe { core::ptr::read_volatile(cmd_reg) };
+                                            cmd &= !asl_storage::ahci::HBA_PX_CMD_ST;
+                                            unsafe { core::ptr::write_volatile(cmd_reg, cmd); }
+                                            let mut t: u32 = 0;
+                                            while (unsafe { core::ptr::read_volatile(cmd_reg) } & asl_storage::ahci::HBA_PX_CMD_CR) != 0 && t < 1_000_000 { t += 1; }
+                                            cmd = unsafe { core::ptr::read_volatile(cmd_reg) };
+                                            cmd &= !asl_storage::ahci::HBA_PX_CMD_FRE;
+                                            unsafe { core::ptr::write_volatile(cmd_reg, cmd); }
+                                            t = 0;
+                                            while (unsafe { core::ptr::read_volatile(cmd_reg) } & asl_storage::ahci::HBA_PX_CMD_FR) != 0 && t < 1_000_000 { t += 1; }
+
+                                            // Program CLB / FB
+                                            unsafe {
+                                                core::ptr::write_volatile((p0 + 0x00) as *mut u32, (clb_phys & 0xFFFF_FFFF) as u32);
+                                                core::ptr::write_volatile((p0 + 0x04) as *mut u32, (clb_phys >> 32) as u32);
+                                                core::ptr::write_volatile((p0 + 0x08) as *mut u32, (fb_phys & 0xFFFF_FFFF) as u32);
+                                                core::ptr::write_volatile((p0 + 0x0C) as *mut u32, (fb_phys >> 32) as u32);
+                                                core::ptr::write_volatile((p0 + 0x10) as *mut u32, 0xFFFF_FFFF); // clear PxIS
+                                                core::ptr::write_volatile((p0 + 0x30) as *mut u32, 0xFFFF_FFFF); // clear PxSERR
+                                            }
+
+                                            // Build Command Header 0 (CFL=5 dwords, PRDTL=1, D2H)
+                                            let hdr = asl_storage::ahci::AhciCommandHeader {
+                                                flags: 5, // 20 bytes / 4 = 5 dwords, W=0 (device-to-host)
+                                                prdtl: 1,
+                                                prdbc: 0,
+                                                ctba: (ctba_phys & 0xFFFF_FFFF) as u32,
+                                                ctbau: (ctba_phys >> 32) as u32,
+                                                rsv1: [0; 4],
+                                            };
+                                            unsafe { core::ptr::write_volatile(clb_virt as *mut asl_storage::ahci::AhciCommandHeader, hdr); }
+
+                                            // Build FIS Reg H2D (ATA IDENTIFY DEVICE = 0xEC) + PRDT[0]
+                                            let fis = asl_storage::ahci::FisRegH2D::identify();
+                                            if let Ok(prdt) = asl_storage::ahci::AhciPrdtEntry::new(buf_phys, 512, true) {
+                                                unsafe {
+                                                    core::ptr::write_volatile(ctba_virt as *mut asl_storage::ahci::FisRegH2D, fis);
+                                                    core::ptr::write_volatile((ctba_virt + 0x80) as *mut asl_storage::ahci::AhciPrdtEntry, prdt);
+                                                }
+                                                // Start FRE then ST
+                                                cmd = unsafe { core::ptr::read_volatile(cmd_reg) };
+                                                cmd |= asl_storage::ahci::HBA_PX_CMD_FRE;
+                                                unsafe { core::ptr::write_volatile(cmd_reg, cmd); }
+                                                cmd |= asl_storage::ahci::HBA_PX_CMD_ST;
+                                                unsafe { core::ptr::write_volatile(cmd_reg, cmd); }
+
+                                                // Issue slot 0 and poll completion with bounded timeout
+                                                let ci_reg = (p0 + 0x38) as *mut u32;
+                                                unsafe { core::ptr::write_volatile(ci_reg, 1); }
+                                                t = 0;
+                                                while (unsafe { core::ptr::read_volatile(ci_reg) } & 1) != 0 && t < 5_000_000 { t += 1; }
+                                                let ci_after = unsafe { core::ptr::read_volatile(ci_reg) };
+                                                let is_after = unsafe { core::ptr::read_volatile((p0 + 0x10) as *const u32) };
+                                                let tfd_after = unsafe { core::ptr::read_volatile((p0 + 0x20) as *const u32) };
+                                                let serr_after = unsafe { core::ptr::read_volatile((p0 + 0x30) as *const u32) };
+                                                early_serial_write_str("[ASL-AHCI-E] IDENTIFY CI="); early_serial_write_u64(ci_after as u64);
+                                                early_serial_write_str(" IS="); early_serial_write_u64(is_after as u64);
+                                                early_serial_write_str(" TFD="); early_serial_write_u64(tfd_after as u64);
+                                                early_serial_write_str(" SERR="); early_serial_write_u64(serr_after as u64);
+                                                early_serial_write_str(" TICKS="); early_serial_write_u64(t as u64);
+                                                early_serial_write_str("\n");
+                                                if (ci_after & 1) == 0 && (tfd_after & 0x01) == 0 {
+                                                    let mut id_buf = [0u8; 512];
+                                                    for i in 0..512 {
+                                                        id_buf[i] = unsafe { core::ptr::read_volatile((buf_virt + i as u64) as *const u8) };
+                                                    }
+                                                    let info = asl_storage::ahci::parse_identify_device(&id_buf);
+                                                    early_serial_write_str("[ASL-AHCI-E] MODEL=");
+                                                    if let Ok(s) = core::str::from_utf8(&info.model) { early_serial_write_str(s.trim()); }
+                                                    early_serial_write_str(" SERIAL=");
+                                                    if let Ok(s) = core::str::from_utf8(&info.serial) { early_serial_write_str(s.trim()); }
+                                                    early_serial_write_str(" FW=");
+                                                    if let Ok(s) = core::str::from_utf8(&info.firmware) { early_serial_write_str(s.trim()); }
+                                                    early_serial_write_str("\n[ASL-AHCI-E] LBA48=");
+                                                    early_serial_write_u64(if info.lba48_supported { 1 } else { 0 });
+                                                    early_serial_write_str(" SECTORS=");
+                                                    early_serial_write_u64(info.total_sectors);
+                                                    early_serial_write_str(" SECTOR_SIZE=");
+                                                    early_serial_write_u64(info.logical_sector_size as u64);
+                                                    early_serial_write_str("\n");
+
+                                                    // V107-STOR-AHCI-001 (Phase F): Live ATA READ DMA EXT (0x25) on LBA 0 (1 sector = 512 B)
+                                                    if info.lba48_supported && info.total_sectors > 0 {
+                                                        unsafe {
+                                                            core::ptr::write_bytes(buf_virt as *mut u8, 0, 512);
+                                                            core::ptr::write_volatile((p0 + 0x10) as *mut u32, 0xFFFF_FFFF); // clear PxIS
+                                                            core::ptr::write_volatile((p0 + 0x30) as *mut u32, 0xFFFF_FFFF); // clear PxSERR
+                                                            let rd_fis = asl_storage::ahci::FisRegH2D::read_dma_ext(0, 1);
+                                                            core::ptr::write_volatile(ctba_virt as *mut asl_storage::ahci::FisRegH2D, rd_fis);
+                                                            core::ptr::write_volatile(ci_reg, 1);
+                                                        }
+                                                        let mut rt: u32 = 0;
+                                                        while (unsafe { core::ptr::read_volatile(ci_reg) } & 1) != 0 && rt < 5_000_000 { rt += 1; }
+                                                        let r_ci = unsafe { core::ptr::read_volatile(ci_reg) };
+                                                        let r_is = unsafe { core::ptr::read_volatile((p0 + 0x10) as *const u32) };
+                                                        let r_tfd = unsafe { core::ptr::read_volatile((p0 + 0x20) as *const u32) };
+                                                        let r_serr = unsafe { core::ptr::read_volatile((p0 + 0x30) as *const u32) };
+                                                        early_serial_write_str("[ASL-AHCI-F] READ_DMA_EXT CI="); early_serial_write_u64(r_ci as u64);
+                                                        early_serial_write_str(" IS="); early_serial_write_u64(r_is as u64);
+                                                        early_serial_write_str(" TFD="); early_serial_write_u64(r_tfd as u64);
+                                                        early_serial_write_str(" SERR="); early_serial_write_u64(r_serr as u64);
+                                                        early_serial_write_str(" TICKS="); early_serial_write_u64(rt as u64);
+                                                        early_serial_write_str("\n");
+                                                        if (r_ci & 1) == 0 && (r_tfd & 0x01) == 0 {
+                                                            let mut sig_buf = [0u8; 16];
+                                                            for i in 0..16 {
+                                                                sig_buf[i] = unsafe { core::ptr::read_volatile((buf_virt + i as u64) as *const u8) };
+                                                            }
+                                                            early_serial_write_str("[ASL-AHCI-F] LBA0_SIG=");
+                                                            if let Ok(s) = core::str::from_utf8(&sig_buf) { early_serial_write_str(s); }
+                                                            early_serial_write_str("\n");
+                                                            if &sig_buf == b"ASL-AHCI-READ-OK" {
+                                                                early_serial_write_str("[ASL-AHCI-F] BYTE_MATCH=PASS\n");
+                                                            } else {
+                                                                early_serial_write_str("[ASL-AHCI-F] BYTE_MATCH=FAIL\n");
+                                                            }
+                                                        }
+
+                                                        // V107-STOR-AHCI-001 (Phase G): Safe ATA WRITE DMA EXT (0x35) on LBA 1 + full 512-byte READ-BACK
+                                                        if info.total_sectors > 1 {
+                                                            for i in 0..512usize {
+                                                                let pat = ((i.wrapping_mul(37)) ^ 0xA5) as u8;
+                                                                unsafe { core::ptr::write_volatile((buf_virt + i as u64) as *mut u8, pat); }
+                                                            }
+                                                            let wr_hdr = asl_storage::ahci::AhciCommandHeader {
+                                                                flags: 5 | (1 << 6), // CFL=5, W=1 (Host-to-Device)
+                                                                prdtl: 1,
+                                                                prdbc: 0,
+                                                                ctba: (ctba_phys & 0xFFFF_FFFF) as u32,
+                                                                ctbau: (ctba_phys >> 32) as u32,
+                                                                rsv1: [0; 4],
+                                                            };
+                                                            unsafe {
+                                                                core::ptr::write_volatile(clb_virt as *mut asl_storage::ahci::AhciCommandHeader, wr_hdr);
+                                                                core::ptr::write_volatile((p0 + 0x10) as *mut u32, 0xFFFF_FFFF);
+                                                                core::ptr::write_volatile((p0 + 0x30) as *mut u32, 0xFFFF_FFFF);
+                                                                let wr_fis = asl_storage::ahci::FisRegH2D::write_dma_ext(1, 1);
+                                                                core::ptr::write_volatile(ctba_virt as *mut asl_storage::ahci::FisRegH2D, wr_fis);
+                                                                core::ptr::write_volatile(ci_reg, 1);
+                                                            }
+                                                            let mut wt: u32 = 0;
+                                                            while (unsafe { core::ptr::read_volatile(ci_reg) } & 1) != 0 && wt < 5_000_000 { wt += 1; }
+                                                            let w_ci = unsafe { core::ptr::read_volatile(ci_reg) };
+                                                            let w_is = unsafe { core::ptr::read_volatile((p0 + 0x10) as *const u32) };
+                                                            let w_tfd = unsafe { core::ptr::read_volatile((p0 + 0x20) as *const u32) };
+                                                            let w_serr = unsafe { core::ptr::read_volatile((p0 + 0x30) as *const u32) };
+                                                            early_serial_write_str("[ASL-AHCI-G] WRITE_DMA_EXT CI="); early_serial_write_u64(w_ci as u64);
+                                                            early_serial_write_str(" IS="); early_serial_write_u64(w_is as u64);
+                                                            early_serial_write_str(" TFD="); early_serial_write_u64(w_tfd as u64);
+                                                            early_serial_write_str(" SERR="); early_serial_write_u64(w_serr as u64);
+                                                            early_serial_write_str(" TICKS="); early_serial_write_u64(wt as u64);
+                                                            early_serial_write_str("\n");
+
+                                                            if (w_ci & 1) == 0 && (w_tfd & 0x01) == 0 {
+                                                                let rd_hdr = asl_storage::ahci::AhciCommandHeader {
+                                                                    flags: 5, // CFL=5, W=0 (Device-to-Host)
+                                                                    prdtl: 1,
+                                                                    prdbc: 0,
+                                                                    ctba: (ctba_phys & 0xFFFF_FFFF) as u32,
+                                                                    ctbau: (ctba_phys >> 32) as u32,
+                                                                    rsv1: [0; 4],
+                                                                };
+                                                                unsafe {
+                                                                    core::ptr::write_bytes(buf_virt as *mut u8, 0, 512);
+                                                                    core::ptr::write_volatile(clb_virt as *mut asl_storage::ahci::AhciCommandHeader, rd_hdr);
+                                                                    core::ptr::write_volatile((p0 + 0x10) as *mut u32, 0xFFFF_FFFF);
+                                                                    core::ptr::write_volatile((p0 + 0x30) as *mut u32, 0xFFFF_FFFF);
+                                                                    let rb_fis = asl_storage::ahci::FisRegH2D::read_dma_ext(1, 1);
+                                                                    core::ptr::write_volatile(ctba_virt as *mut asl_storage::ahci::FisRegH2D, rb_fis);
+                                                                    core::ptr::write_volatile(ci_reg, 1);
+                                                                }
+                                                                let mut rbt: u32 = 0;
+                                                                while (unsafe { core::ptr::read_volatile(ci_reg) } & 1) != 0 && rbt < 5_000_000 { rbt += 1; }
+                                                                let rb_ci = unsafe { core::ptr::read_volatile(ci_reg) };
+                                                                let rb_is = unsafe { core::ptr::read_volatile((p0 + 0x10) as *const u32) };
+                                                                let rb_tfd = unsafe { core::ptr::read_volatile((p0 + 0x20) as *const u32) };
+                                                                let rb_serr = unsafe { core::ptr::read_volatile((p0 + 0x30) as *const u32) };
+                                                                early_serial_write_str("[ASL-AHCI-G] READBACK CI="); early_serial_write_u64(rb_ci as u64);
+                                                                early_serial_write_str(" IS="); early_serial_write_u64(rb_is as u64);
+                                                                early_serial_write_str(" TFD="); early_serial_write_u64(rb_tfd as u64);
+                                                                early_serial_write_str(" SERR="); early_serial_write_u64(rb_serr as u64);
+                                                                early_serial_write_str(" TICKS="); early_serial_write_u64(rbt as u64);
+                                                                early_serial_write_str("\n");
+                                                                if (rb_ci & 1) == 0 && (rb_tfd & 0x01) == 0 {
+                                                                    let mut mismatches: u64 = 0;
+                                                                    for i in 0..512usize {
+                                                                        let expected = ((i.wrapping_mul(37)) ^ 0xA5) as u8;
+                                                                        let actual = unsafe { core::ptr::read_volatile((buf_virt + i as u64) as *const u8) };
+                                                                        if actual != expected { mismatches += 1; }
+                                                                    }
+                                                                    early_serial_write_str("[ASL-AHCI-G] BYTE_FOR_BYTE_512=");
+                                                                    if mismatches == 0 {
+                                                                        early_serial_write_str("PASS\n");
+                                                                    } else {
+                                                                        early_serial_write_str("FAIL mismatches=");
+                                                                        early_serial_write_u64(mismatches);
+                                                                        early_serial_write_str("\n");
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let _ = unsafe { ahci_space.unmap_page(mmio_virt) };
+                        }
+                    }
+                }
+            }
+        }
         early_serial_write_str("[ASL-INV] Device Inventory Count: ");
         early_serial_write_u64(hw_inv.count() as u64);
         early_serial_write_str("\n[ASL-INV] PCI Discovery Complete\n");
@@ -3022,12 +3700,16 @@ pub unsafe extern "C" fn _asl_kernel_entry(handover_ptr: *const AslBootHandover)
                 early_serial_write_str("[NET] POLL_ONCE_ACTIVE SYN_TX_SUBMITTED=0\n");
             }
         }
-        virtio_modern_msix::run_modern_virtio_msix_test(
-            &pci_transport,
-            &pci_devices[..pci_count],
-            hv.kernel_virtual_base,
-            hv.kernel_physical_base,
-        );
+        if !virtio_net_boot::virtio_net_is_ready() {
+            virtio_modern_msix::run_modern_virtio_msix_test(
+                &pci_transport,
+                &pci_devices[..pci_count],
+                hv.kernel_virtual_base,
+                hv.kernel_physical_base,
+            );
+        } else {
+            early_serial_write_str("[ASL-VIRTIO-PCI] SKIP run_modern_virtio_msix_test: device owned by virtio_net_boot\n");
+        }
         let net_ready = virtio_net_boot::virtio_net_is_ready();
         if net_runtime::init_net_runtime(net_ready) && net_ready {
             let _ = net_runtime::configure_static_ipv4([10, 0, 2, 15], 24, Some([10, 0, 2, 2]));
@@ -3441,6 +4123,7 @@ pub unsafe extern "C" fn _asl_kernel_entry(handover_ptr: *const AslBootHandover)
                     }
                 }
                 asl_cockpit_shell::Echo::Backspace => unsafe {
+                    gambar_penanda_kursor(false);
                     gema_hapus(&mut *fb_echo);
                     catat_sel_kursor();
                 },
@@ -3452,10 +4135,19 @@ pub unsafe extern "C" fn _asl_kernel_entry(handover_ptr: *const AslBootHandover)
                     }
                 }
                 asl_cockpit_shell::Echo::Rewrite(hapus) => unsafe {
+                    gambar_penanda_kursor(false);
                     let fb = &mut *fb_echo;
                     buang_tampilan(fb, hapus);
-                    cetak_baris(fb, shell.current_line());
-                    catat_sel_kursor();
+                    let line = shell.current_line();
+                    cetak_baris(fb, line);
+                    let cw = 8 * fb.scale;
+                    if cw > 0 && fb.is_available() {
+                        let line_start_x = fb.cursor_x.saturating_sub(line.len() * cw);
+                        KURSOR_SEL = (line_start_x + shell.cursor_pos * cw, fb.cursor_y);
+                        gambar_penanda_kursor(true);
+                    } else {
+                        catat_sel_kursor();
+                    }
                 },
                 asl_cockpit_shell::Echo::Candidates => unsafe {
                     let fb = &mut *fb_echo;
@@ -3497,7 +4189,21 @@ pub unsafe extern "C" fn _asl_kernel_entry(handover_ptr: *const AslBootHandover)
                     asl_cockpit_shell::write_help(|s| out.text(s));
                     susun_ulang_titik_ketik(&cwd, &shell, &mut prompt_buf);
                 },
-                asl_cockpit_shell::Echo::None => {}
+                asl_cockpit_shell::Echo::None => unsafe {
+                    // V107-SHELL-EDITABLE-CURSOR-004: Sync blinking cursor cell on Left/Right/Home/End.
+                    let fb = &mut *fb_echo;
+                    let cw = 8 * fb.scale;
+                    if cw > 0 && fb.is_available() {
+                        let line = shell.current_line();
+                        let line_start_x = fb.cursor_x.saturating_sub(line.len() * cw);
+                        let new_x = line_start_x + shell.cursor_pos * cw;
+                        if new_x != KURSOR_SEL.0 {
+                            gambar_penanda_kursor(false);
+                            KURSOR_SEL.0 = new_x;
+                            gambar_penanda_kursor(true);
+                        }
+                    }
+                },
             }
 
             // Jalur ganda misi v1.0.2 Bagian 6: registry kanonik dicoba lebih
@@ -3535,7 +4241,16 @@ pub unsafe extern "C" fn _asl_kernel_entry(handover_ptr: *const AslBootHandover)
                             biarkan_label = unsafe { buka_pemandu(&out, syntax) };
                             cmd = asl_cockpit_shell::ShellCommand::Empty;
                         }
-                        asl_cockpit_shell::LineOutcome::NotCanonical => {}
+                        asl_cockpit_shell::LineOutcome::NotCanonical => {
+                            let line = shell.last_submitted().trim();
+                            if line == "ping" || line.starts_with("ping ") {
+                                let args = if line.len() > 4 { line[4..].trim() } else { "" };
+                                unsafe {
+                                    run_shell_ping(args, &out, &mut keyboard);
+                                }
+                                cmd = asl_cockpit_shell::ShellCommand::Empty;
+                            }
+                        }
                     }
                 }
             }
@@ -3555,23 +4270,30 @@ pub unsafe extern "C" fn _asl_kernel_entry(handover_ptr: *const AslBootHandover)
                         bersihkan_layar();
                     },
                     asl_cockpit_shell::ShellCommand::MemInfo => {
-                        let installed_mb = if !handover_ptr.is_null() {
-                            unsafe { (*handover_ptr).calculate_installed_memory() / (1024 * 1024) }
+                        let installed_bytes = if !handover_ptr.is_null() {
+                            unsafe { (*handover_ptr).calculate_installed_memory() }
                         } else {
                             0
                         };
-                        early_serial_write_str("Installed RAM: ");
-                        early_serial_write_u64(installed_mb);
-                        early_serial_write_str(" MB\nFree Heap Pages: ");
-                        early_serial_write_u64(kernel.memory_allocator.free_pages as u64);
-                        early_serial_write_str("\n");
-
+                        let total_mb = installed_bytes / (1024 * 1024);
+                        let total_kb = installed_bytes / 1024;
+                        let free_kb = (kernel.memory_allocator.free_pages as u64).saturating_mul(4);
+                        let used_kb = total_kb.saturating_sub(free_kb);
+                        early_serial_write_str("RAM\nTotal: ");
+                        early_serial_write_u64(total_mb);
+                        early_serial_write_str(" MB\nUsed:  ");
+                        early_serial_write_u64(used_kb);
+                        early_serial_write_str(" KB\nFree:  ");
+                        early_serial_write_u64(free_kb);
+                        early_serial_write_str(" KB\n");
                         unsafe {
-                            (*fb).write_str("Installed RAM: ");
-                            (*fb).write_u64(installed_mb);
-                            (*fb).write_str(" MB | Free Heap Pages: ");
-                            (*fb).write_u64(kernel.memory_allocator.free_pages as u64);
-                            (*fb).write_str("\n");
+                            (*fb).write_str("RAM\nTotal: ");
+                            (*fb).write_u64(total_mb);
+                            (*fb).write_str(" MB\nUsed:  ");
+                            (*fb).write_u64(used_kb);
+                            (*fb).write_str(" KB\nFree:  ");
+                            (*fb).write_u64(free_kb);
+                            (*fb).write_str(" KB\n");
                         }
                     }
                     asl_cockpit_shell::ShellCommand::CpuInfo => {
@@ -3592,14 +4314,35 @@ pub unsafe extern "C" fn _asl_kernel_entry(handover_ptr: *const AslBootHandover)
                         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
                         let trimmed_brand = "Universal Sovereign CPU";
 
-                        early_serial_write_str("CPU Model: ");
+                        let now_tsc = read_monotonic_tsc();
+                        let load_sample = unsafe { (*core::ptr::addr_of_mut!(CPU_LOAD_SAMPLER)).sample(now_tsc) };
+                        let major_frame = kernel.scheduler.major_frame_duration_us as u64;
+                        let part_slot_pct = if major_frame > 0 && kernel.scheduler.slot_count > 0 {
+                            (kernel.scheduler.slots[0].duration_microseconds as u64 * 100) / major_frame
+                        } else {
+                            0
+                        };
+                        early_serial_write_str("CPU\nModel:          ");
                         early_serial_write_str(trimmed_brand);
-                        early_serial_write_str("\n");
-
+                        early_serial_write_str("\nCPU Load:       ");
+                        match load_sample {
+                            Some(pct) => { early_serial_write_u64(pct as u64); early_serial_write_str("%"); }
+                            None => early_serial_write_str("UNAVAILABLE"),
+                        }
+                        early_serial_write_str("\nPartition Slot: ");
+                        early_serial_write_u64(part_slot_pct);
+                        early_serial_write_str("%\n");
                         unsafe {
-                            (*fb).write_str("CPU Model: ");
+                            (*fb).write_str("CPU\nModel:          ");
                             (*fb).write_str(trimmed_brand);
-                            (*fb).write_str("\n");
+                            (*fb).write_str("\nCPU Load:       ");
+                            match load_sample {
+                                Some(pct) => { (*fb).write_u64(pct as u64); (*fb).write_str("%"); }
+                                None => (*fb).write_str("UNAVAILABLE"),
+                            }
+                            (*fb).write_str("\nPartition Slot: ");
+                            (*fb).write_u64(part_slot_pct);
+                            (*fb).write_str("%\n");
                         }
                     }
                     asl_cockpit_shell::ShellCommand::LsPci => {
@@ -4036,7 +4779,15 @@ pub unsafe extern "C" fn _asl_kernel_entry(handover_ptr: *const AslBootHandover)
         }
 
         #[cfg(target_arch = "x86_64")]
-        core::arch::asm!("pause", options(nomem, nostack, preserves_flags));
+        if input_char.is_none() {
+            let idle_start = read_monotonic_tsc();
+            core::arch::asm!("pause", options(nomem, nostack, preserves_flags));
+            let idle_end = read_monotonic_tsc();
+            unsafe {
+                (*core::ptr::addr_of_mut!(CPU_LOAD_SAMPLER))
+                    .record_idle(idle_end.wrapping_sub(idle_start));
+            }
+        }
         #[cfg(not(target_arch = "x86_64"))]
         core::hint::spin_loop();
     }
@@ -6395,5 +7146,252 @@ mod rnd11_et_exec_tests {
         elf[104..112].copy_from_slice(&128u64.to_le_bytes()); // p_memsz (64 B BSS)
 
         assert_eq!(inspect_et_exec_pt_load(&elf), Ok((0x400000, 128)));
+    }
+}
+
+// -----------------------------------------------------------------------------
+// V107-RING3-LIVE-001 (Phase K): Safe Limine External ELF Module Handoff
+// -----------------------------------------------------------------------------
+
+static LIMINE_MODULE_PTR: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static LIMINE_MODULE_LEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Register the validated Limine `/apps/hello-userspace` module slice for Ring 3 loading.
+pub fn set_limine_module_elf(addr: *const u8, len: usize) {
+    if !addr.is_null() && len > 0 {
+        LIMINE_MODULE_PTR.store(addr as u64, core::sync::atomic::Ordering::Release);
+        LIMINE_MODULE_LEN.store(len, core::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Retrieve the registered Limine module `(ptr, len)` if present.
+/// Loads `LEN` before `PTR` with `Acquire` to pair with `set_limine_module_elf`'s `PTR`-then-`LEN` `Release` stores.
+pub fn get_limine_module_elf() -> Option<(*const u8, usize)> {
+    let len = LIMINE_MODULE_LEN.load(core::sync::atomic::Ordering::Acquire);
+    let ptr = LIMINE_MODULE_PTR.load(core::sync::atomic::Ordering::Acquire);
+    if ptr != 0 && len > 0 && (ptr as usize).checked_add(len).is_some() {
+        Some((ptr as *const u8, len))
+    } else {
+        None
+    }
+}
+
+/// V107-CPU-LOAD-REALTIME-001: Real monotonic idle/busy CPU Load sampler.
+/// Uses interval deltas: `CPU Load (%) = (dTotal - dIdle) / dTotal * 100`.
+/// Single-core (BSP) accounting; SMP per-core accounting is not yet implemented.
+#[derive(Debug, Copy, Clone)]
+pub struct CpuLoadSampler {
+    initialized: bool,
+    last_total: u64,
+    last_idle: u64,
+    idle_accum: u64,
+    last_load_pct: Option<u8>,
+}
+
+impl CpuLoadSampler {
+    pub const fn new() -> Self {
+        Self {
+            initialized: false,
+            last_total: 0,
+            last_idle: 0,
+            idle_accum: 0,
+            last_load_pct: None,
+        }
+    }
+
+    #[inline]
+    pub fn record_idle(&mut self, delta_ticks: u64) {
+        self.idle_accum = self.idle_accum.saturating_add(delta_ticks);
+    }
+
+    /// Computes CPU Load (%) from the delta since the previous valid sample.
+    /// Returns `None` on the very first call (initialization sample).
+    pub fn sample(&mut self, now_total: u64) -> Option<u8> {
+        if !self.initialized {
+            self.initialized = true;
+            self.last_total = now_total;
+            self.last_idle = self.idle_accum;
+            return None;
+        }
+        let d_total = now_total.wrapping_sub(self.last_total);
+        if d_total == 0 {
+            return self.last_load_pct;
+        }
+        let d_idle = self.idle_accum.saturating_sub(self.last_idle);
+        let busy = d_total.saturating_sub(d_idle);
+        let pct = ((busy as u128 * 100u128) / (d_total as u128)).min(100) as u8;
+        self.last_total = now_total;
+        self.last_idle = self.idle_accum;
+        self.last_load_pct = Some(pct);
+        Some(pct)
+    }
+}
+
+static mut CPU_LOAD_SAMPLER: CpuLoadSampler = CpuLoadSampler::new();
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub fn read_monotonic_tsc() -> u64 {
+    let lo: u32;
+    let hi: u32;
+    unsafe {
+        core::arch::asm!(
+            "rdtsc",
+            out("eax") lo,
+            out("edx") hi,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    ((hi as u64) << 32) | (lo as u64)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+pub fn read_monotonic_tsc() -> u64 {
+    0
+}
+
+#[cfg(test)]
+mod v107_cpu_load_tests {
+    use super::*;
+
+    #[test]
+    fn test_cpu_load_first_sample_is_none() {
+        let mut s = CpuLoadSampler::new();
+        assert_eq!(s.sample(1_000), None);
+    }
+
+    #[test]
+    fn test_cpu_load_idle_busy_and_mixed() {
+        let mut s = CpuLoadSampler::new();
+        assert_eq!(s.sample(1_000), None);
+
+        // 100% idle
+        s.record_idle(1_000);
+        assert_eq!(s.sample(2_000), Some(0));
+
+        // 100% busy
+        assert_eq!(s.sample(3_000), Some(100));
+
+        // 50% busy / 50% idle
+        s.record_idle(500);
+        assert_eq!(s.sample(4_000), Some(50));
+
+        // Return to idle
+        s.record_idle(1_000);
+        assert_eq!(s.sample(5_000), Some(0));
+    }
+
+    #[test]
+    fn test_cpu_load_zero_interval_and_clamp() {
+        let mut s = CpuLoadSampler::new();
+        assert_eq!(s.sample(100), None);
+        assert_eq!(s.sample(100), None);
+        s.record_idle(200);
+        assert_eq!(s.sample(200), Some(0));
+        // Zero interval keeps previous valid sample
+        assert_eq!(s.sample(200), Some(0));
+    }
+}
+
+static EFI_SYSTEM_TABLE_PTR: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// Store the Limine-provided EFI System Table pointer (0 if legacy BIOS / absent).
+static EFI_RT_CODE_START: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+static EFI_RT_CODE_END: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// Record the validated EfiRuntimeServicesCode physical range [start, end_excl).
+pub fn set_efi_runtime_code_range(start: u64, end_excl: u64) {
+    if start != 0 && end_excl > start {
+        EFI_RT_CODE_START.store(start, core::sync::atomic::Ordering::Release);
+        EFI_RT_CODE_END.store(end_excl, core::sync::atomic::Ordering::Release);
+    }
+}
+
+pub fn set_efi_system_table_ptr(addr: u64) {
+    EFI_SYSTEM_TABLE_PTR.store(addr, core::sync::atomic::Ordering::Release);
+}
+
+#[cfg(not(test))]
+fn try_persist_primary_failed_and_reset() {
+    #[repr(C)]
+    struct EfiGuid { data1: u32, data2: u16, data3: u16, data4: [u8; 8] }
+    #[repr(C)]
+    struct AslBootState { magic: u32, version: u16, flags: u16, fail_count: u32, checksum: u32 }
+    type EfiSetVariable = extern "efiapi" fn(*const u16, *const EfiGuid, u32, usize, *const core::ffi::c_void) -> usize;
+    type EfiResetSystem = extern "efiapi" fn(u32, usize, usize, *const core::ffi::c_void);
+
+    const EFI_SYST_SIG: u64 = 0x5453_5953_2049_4249;
+    const EFI_RTSERV_SIG: u64 = 0x5652_4553_544E_5552;
+    const EFI_VAR_NV_BS_RT: u32 = 0x0000_0007;
+    const EFI_SUCCESS: usize = 0;
+    const ASL_STATE_MAGIC: u32 = 0x4153_4C31;
+    const ASL_STATE_VERSION: u16 = 1;
+    const FLAG_PRIMARY_FAILED: u16 = 0x0001;
+    const ASL_GUID: EfiGuid = EfiGuid { data1: 0xA51C_0001, data2: 0x2026, data3: 0x4107, data4: [0xB0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x07] };
+    const VAR_NAME: [u16; 15] = [b'A' as u16,b'S' as u16,b'L' as u16,b'_' as u16,b'B' as u16,b'O' as u16,b'O' as u16,b'T' as u16,b'_' as u16,b'S' as u16,b'T' as u16,b'A' as u16,b'T' as u16,b'E' as u16,0];
+
+    let st_addr = EFI_SYSTEM_TABLE_PTR.load(core::sync::atomic::Ordering::Acquire);
+    if st_addr == 0 || (st_addr & 0x7) != 0 {
+        early_serial_write_str("[ASL-CORE-PANIC] EFI_RS_UNAVAILABLE (no EFI System Table)\n");
+        return;
+    }
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!("cli", options(nomem, nostack, preserves_flags));
+        let st_sig = core::ptr::read_volatile(st_addr as *const u64);
+        if st_sig != EFI_SYST_SIG {
+            early_serial_write_str("[ASL-CORE-PANIC] EFI_RS_INVALID (bad EFI_SYSTEM_TABLE sig)\n");
+            return;
+        }
+
+        let rs_raw = core::ptr::read_volatile((st_addr + 0x58) as *const u64);
+        if rs_raw == 0 || (rs_raw & 0x7) != 0 { early_serial_write_str("[ASL-CORE-PANIC] EFI_RS_INVALID (null/unaligned RS)\n"); return; } let rs_addr = rs_raw;
+        if rs_addr == 0 || (rs_addr & 0x7) != 0 {
+            early_serial_write_str("[ASL-CORE-PANIC] EFI_RS_INVALID (null RuntimeServices)\n");
+            return;
+        }
+        let rs_sig = core::ptr::read_volatile(rs_addr as *const u64);
+        if rs_sig != EFI_RTSERV_SIG {
+            early_serial_write_str("[ASL-CORE-PANIC] EFI_RS_INVALID (bad RUNTSERV sig)\n");
+            return;
+        }
+        let set_var_ptr = core::ptr::read_volatile((rs_addr + 0x58) as *const u64);
+        let reset_ptr = core::ptr::read_volatile((rs_addr + 0x68) as *const u64);
+        if set_var_ptr == 0 || reset_ptr == 0 {
+            early_serial_write_str("[ASL-CORE-PANIC] EFI_RS_INVALID (null fn pointer)\n");
+            return;
+        }
+        let rt_code_start = EFI_RT_CODE_START.load(core::sync::atomic::Ordering::Acquire);
+        let rt_code_end = EFI_RT_CODE_END.load(core::sync::atomic::Ordering::Acquire);
+        if rt_code_start == 0 || rt_code_end <= rt_code_start {
+            early_serial_write_str("[ASL-CORE-PANIC] EFI_RS_INVALID (no runtime code range)\n");
+            return;
+        }
+        if set_var_ptr < rt_code_start || set_var_ptr >= rt_code_end
+            || reset_ptr < rt_code_start || reset_ptr >= rt_code_end
+            || (set_var_ptr & 0x1) != 0 || (reset_ptr & 0x1) != 0
+        {
+            early_serial_write_str("[ASL-CORE-PANIC] EFI_RS_INVALID (fn ptr out of bounds)\n");
+            return;
+        }
+        let set_variable: EfiSetVariable = core::mem::transmute(set_var_ptr);
+        let reset_system: EfiResetSystem = core::mem::transmute(reset_ptr);
+        let flags = FLAG_PRIMARY_FAILED;
+        let fail_count: u32 = 1;
+        let checksum = ASL_STATE_MAGIC.wrapping_add(ASL_STATE_VERSION as u32).wrapping_add((flags as u32) << 16).wrapping_add(fail_count) ^ 0x5A5A_A5A5;
+        let state = AslBootState { magic: ASL_STATE_MAGIC, version: ASL_STATE_VERSION, flags, fail_count, checksum };
+        let rc = set_variable(VAR_NAME.as_ptr(), &ASL_GUID, EFI_VAR_NV_BS_RT, core::mem::size_of::<AslBootState>(), (&state as *const AslBootState) as *const core::ffi::c_void);
+        if rc == EFI_SUCCESS {
+            early_serial_write_str("[ASL-CORE-PANIC] PRIMARY_FAILED_PERSISTED -> RESET\n");
+            reset_system(0, 0, 0, core::ptr::null());
+        } else {
+            early_serial_write_str("[ASL-CORE-PANIC] SET_VARIABLE_FAILED rc=0x");
+            early_serial_write_hex64(rc as u64);
+            early_serial_write_str(" (no reset)\n");
+        }
     }
 }

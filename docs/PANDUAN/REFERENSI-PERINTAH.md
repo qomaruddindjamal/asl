@@ -531,4 +531,4 @@ Batas yang dinyatakan jujur (F7 parsial):
 
 
 
-- **Identitas Rilis Terkini:** `v1.0.6`
+- **Identitas Rilis Terkini:** `v1.0.7`

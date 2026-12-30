@@ -1,72 +1,91 @@
-# ASL Kernel v1.0.6
+# ASL Kernel v1.0.7
 
-**ASL Kernel** adalah **Hybrid Modular Microkernel** bare-metal `#![no_std]` berbahasa Rust untuk arsitektur `x86_64-unknown-none` dengan bootloader Limine, mengadopsi prinsip **IMA / ARINC 653** dan **AFDX-style IPC (ARINC 664)** (DO-178C-aligned, ladder DAL-C → DAL-A; *bukan* klaim sertifikasi DAL-A).
+**ASL Kernel** adalah **Microkernel** bare-metal `#![no_std]` berbahasa Rust untuk arsitektur `x86_64-unknown-none` dengan bootloader Limine, mengadopsi prinsip **IMA / ARINC 653** dan **AFDX-style IPC (ARINC 664)** (DO-178C-aligned, *bukan* klaim sertifikasi).
 
-> **Urutan Rilis Wajib (`v1.0.3 → v1.0.4 → v1.0.5 → v1.0.6`):**
+> **Urutan Rilis Wajib (`v1.0.3 → v1.0.4 → v1.0.5 → v1.0.6 → v1.0.7`):**
 > - **v1.0.3** — Rilis sebelumnya ([GitHub Release](https://github.com/qomaruddindjamal/asl/releases/tag/v1.0.3)).
 > - **v1.0.4** — Rilis resmi sebelumnya ([GitHub Release](https://github.com/qomaruddindjamal/asl/releases/tag/v1.0.4)).
 > - **v1.0.5** — Resmi dirilis ([GitHub Release](https://github.com/qomaruddindjamal/asl/releases/tag/v1.0.5)).
-> - **v1.0.6** — **Versi terbaru dan resmi dirilis** ([GitHub Release](https://github.com/qomaruddindjamal/asl/releases/tag/v1.0.6), tag `v1.0.6` @ `7ac2e92`).
+> - **v1.0.6** — Rilis resmi sebelumnya ([GitHub Release](https://github.com/qomaruddindjamal/asl/releases/tag/v1.0.6), tag `v1.0.6` @ `7ac2e92`).
+> - **v1.0.7** — **Versi development / release candidate saat ini** (menunggu otorisasi publikasi terpisah; belum dipublikasikan ke GitHub Release).
 
 ---
 
-## What's New in v1.0.6 (Verified)
-- **Multi-Bus Recursive PCIe Bridge & Device Classification (`asl-driver-pci/src/discovery.rs`):** Bounded traversal (`MAX_BUS_DEPTH = 8`), 256-bus cycle guard bitmap, dan klasifikasi deterministik read-only untuk NVMe, AHCI SATA, RAID, USB (`UHCI`/`OHCI`/`EHCI`/`xHCI`), Ethernet, Wi-Fi, Bluetooth, Audio (`AC'97`/`HDA`), Display/GPU, SMBus, dan PCI-to-PCI Bridge (`15/15 PASS`).
-- **AHCI SATA Controller Probing (`asl-storage/src/ahci.rs`):** `AhciMmioReader`, `is_ahci_controller`, dan `probe_ports` dengan mock MMIO (`104/104 PASS`).
-- **Network Stack Hardening (`asl-net`):** Penguatan TCP, UDP, ICMP, DHCP, DNS + 389 adversarial fuzz input (`0 panic`, `40/40 PASS`).
-- **Technical Debt Remediation:** `TCAM-01` priority lookup (`asl-tcam` `2/2 PASS`), `STOR-01` bitmap `SplitVirtqueueState` (`asl-storage`), `STOR-02` NUL path check (`vfs.rs`), `UNDI-01` SPSC atomic ring (`asl-undi-npu` `2/2 PASS`), dan integrasi `IovaLease` (`asl-undi-npu`, `asl-cctv-dma` `5/5 PASS`).
-- **MitraOS `ET_EXEC` Limine Module & Syscall Sync (`1..8`):** `LimineModuleRequest` + `validate_et_exec_module` + `inspect_et_exec_pt_load` (`[ASL-MOD]`, `[ASL-ELF64]` verified in QEMU); slot kanonik `SYS_GETPID = 8` (tidak bentrok dengan `SYS_READ = 3`).
-- **Memory Optimization (`.bss`):** Deduplikasi `P6_RAMFS` → `RAMDISK_FS` (`-256.0 KiB`) dan feature flag `low-ram-3mb` (total `.bss` `1,018,376 B` / `994.5 KiB`, `-352.0 KiB` dari baseline `1,346.5 KiB`).
-- **Three-Component Sync:** `asl-cockpit-shell` `v1.0.6` (`49/49 PASS`, `SubsystemDiagSnapshot`) dan `asl-kernel-core-secondary` (`14/14 PASS`, paritas `asl_fault_notifier` + `.asl_secondary`).
+## What's New in v1.0.7 (Verified)
+- **Live Ring 3 / CPL3 Execution (`-m 4M` BIOS/Limine):** Pemuatan eksternal `ELF64 ET_EXEC`, validasi `PT_LOAD`, mapping kode `USER/RX`, stack `USER/RW/NX`, isolasi `GS`, dan perbaikan relokasi alamat fisik Limine (`V107_RING3_LIVE_001_REPORT.md`).
+- **Ring 3 Syscall Contract & Supervisor Isolation (`-m 4M` BIOS/Limine):** `SYS_EXIT`, `SYS_WRITE`, `SYS_YIELD` (`4 == 0`), `SYS_GETPID` (`8 == 1`), penolakan syscall tercadang (`3, 5, 6, 7 == -3`), serta proteksi halaman supervisor (`0xFFFFFFFF80100000`) dengan penangkapan `#PF` CPL3 (`VECTOR=0x0E`, `ERROR=0x05`) ke Controlled Halt (`cli; hlt`).
+- **Secondary Kernel Dual-Role & Live Exceptions:** Standalone `asl-secondary-bin` (`41,528 B`) mendukung **Recovery Mode** (`ASL-SEC-RECOVERY>`, terverifikasi di BIOS/Limine `4 MB`) dan **Replacement Mode**, serta handler eksepsi live `#DE`, `#GP`, dan `#PF + CR2` (`V107_SECONDARY_LIVE_EXCEPTION_VALIDATION.md`).
+- **Stage-1 Boot Supervisor & Recovery Lifecycle (UEFI/OVMF `256 MB`):** Aplikasi UEFI `BOOTX64.efi` (`M036`, `9,728 B`) dengan verifikasi `SHA-256` Primary ELF, deteksi missing/corrupt, state NV persisten `ASL_BOOT_STATE`, dan siklus pemulihan eksplisit (`S1–S5, S7, S9, R1–R11` PASS).
+- **EFI Runtime Services Identity Mapping (UEFI/OVMF `256 MB`):** Mapping identitas fisik `0x745` halaman (`VA == PA`, `WB` untuk RAM, `UC` untuk MMIO, `US=0`) sebelum startup AP, `IA32_PAT = 0x0000010500070406`, `T1–T4` (`SetVariable`/`GetVariable` + persistensi reboot), `ResetSystem(EfiResetCold)`, dan validasi batas `[rt_code_start, rt_code_end)` (`M023–M034`).
+- **Diagnostic Panic-to-Secondary E2E (`M038`, UEFI/OVMF `256 MB`):** Rantai penuh Primary panic → `FLAG_PRIMARY_FAILED` → cold reset → Stage-1 → `ASL-SEC-RECOVERY>` terverifikasi menggunakan artefak diagnostik terisolasi `M038` (terpisah dari produksi `M032`/`M036`).
+- **AHCI DMA Read/Write (`V107-STOR-AHCI-001`):** Implementasi dan validasi runtime DMA read/write pada QEMU `q35` (`PHASE-F-READ-DMA` dan `PHASE-G-WRITE-DMA` PASS).
+- **Network Hardening & Stability (`V107-NET-HARDEN-001`):** Perbaikan antrean TX VirtIO-Net, kepemilikan perangkat, ARP, ICMP, IPv4/TCP, uji stabilitas runtime (`V107-NET-RUNTIME-STABILITY-VALIDATION-001-REPORT.md`), dan **52/52** regression test `asl-net` yang dipulihkan dari `889378c` (`protocol_peer_integration` `8/8`, `tcp_deterministic_reliability` `16/16`, `virtio_ring_invariants` `15/15`, `virtio_ring_lifecycle` `7/7`, `virtio_tx_queue_safety` `6/6`; `0 failed, 0 ignored, 0 filtered`; 1 warning `unused_assignments` di `asl-net/src/dns.rs:98`).
+- **Cockpit Shell Prompt Fix (`V107-SHELL-PROMPT-001`):** Prompt Primary `ASL-KERNEL>_` terverifikasi pada boot BIOS/Limine `4 MB` (`V107_M038S4_BIOS_4MB_MINIMUM_RAM_REPORT.md`).
 
 ---
 
-## Version-to-Version Comparison (`v1.0.5` vs `v1.0.6`)
+## Version-to-Version Comparison (`v1.0.6` vs `v1.0.7`)
 
-| Area | v1.0.5 | v1.0.6 | Improvement |
+| Area | v1.0.6 | v1.0.7 | Improvement |
 |---|---|---|---|
-| **Kernel Architecture & Core** | Priority 1/2 baseline (`35` tests) | `37/37 PASS`, `inspect_et_exec_pt_load`, dedup `P6_RAMFS` (`-256 KiB` `.bss`) | Lebih ramping & mendukung inspeksi `ET_EXEC` |
-| **Scheduler & Interrupts** | `asl-sched` `18/18`, APIC/MSI-X | `18/18 PASS`, `M0..M6` & vec `0x40`/`0x42` verified on QEMU `q35` | Stabil tanpa regresi |
-| **Hardware Bus & PCI Inventory** | Single-bus `asl-driver-pci` (`12` tests) | Multi-bus recursive + 16 class hints (`15/15 PASS`, zero-heap) | Klasifikasi USB/Audio/Wi-Fi/BT/GPU/SMBus |
-| **Storage & Filesystem** | `asl-storage` `102` tests | `104/104 PASS`, AHCI probing + `SplitVirtqueueState` bitmap + VFS NUL guard | Anti double-free & probing AHCI |
-| **Network Stack & Drivers** | `asl-net` `35/35` | `40/40 PASS` + 389 fuzz inputs (`0 panic`) | Hardening parser L2–L7 |
-| **ASL Shell (`asl-cockpit-shell`)** | `v1.0.5` (`48/48 PASS`) | **`v1.0.6`** (`49/49 PASS`, `SubsystemDiagSnapshot`) | Sinkronisasi versi & telemetri DMA/NPU/CCTV |
-| **Secondary Kernel** | `14/14 PASS` | `14/14 PASS` (`SINKRON`, `.asl_secondary` + `asl_fault_notifier`) | Paritas terverifikasi |
-| **Ring 3 / Userspace Readiness** | Inline payload only | `LimineModuleRequest` + `ET_EXEC` validation + syscall `1..8` sync | Siap untuk `iretq` live di `v1.0.7` |
-| **Multi-Architecture Readiness** | `x86_64` primary | `x86_64` verified; `AArch64` & `RV64GC` dipisahkan ke `v1.0.7+` | Scope rilis jujur & terpisah |
-| **Testing & Regression** | `105/105` recorded | **`381 passed, 0 failed, 0 ignored`** (31 lib suites / 32 Cargo members) | Full workspace terverifikasi |
-| **Boot / Runtime Verification** | QEMU SLIRP | QEMU `q35` `-m 4M` PASS (`4,383 B` serial, `0` crash) | Lantai RAM terukur jujur (`3M` gagal) |
+| **Kernel Architecture & Core** | Hybrid Modular Microkernel baseline (`37/37` lib tests) | **Microkernel** (`43/43` `asl-kernel-core` lib tests; M032 ELF `527,184 B`) | Validasi `ET_EXEC` & relokasi fisik Limine |
+| **Ring 3 / Userspace** | `LimineModuleRequest` + `ET_EXEC` validation only | Live CPL3 (`USER/RX`, `USER/RW/NX`, GS isolation), syscall `1..8`, supervisor `#PF` capture (`4 MB` BIOS/Limine) | Eksekusi userspace nyata & isolasi supervisor |
+| **Storage (`asl-storage`)** | AHCI mock MMIO probing (`104/104`) | AHCI DMA Read/Write verified on QEMU `q35` | Transisi dari mock probing ke DMA nyata |
+| **Networking (`asl-net`)** | Hardening + 389 fuzz inputs (`40/40`) | VirtIO-Net TX queue fix, device ownership fix, ARP/ICMP/IPv4/TCP runtime stability | Stabilitas runtime jaringan terverifikasi |
+| **ASL Shell (`asl-cockpit-shell`)** | `v1.0.6` (`49/49 PASS`) | Prompt fix (`ASL-KERNEL>_`) terverifikasi pada BIOS/Limine `4 MB` | Perbaikan defect prompt double-underscore |
+| **Secondary Kernel** | `14/14 PASS` parity | Standalone `asl-secondary-bin` (`41,528 B`), Dual-Role + live `#DE`/`#GP`/`#PF+CR2` | Recovery Mode BIOS `4 MB` & handler eksepsi live |
+| **Stage-1 & EFI Runtime** | Belum tersedia | `BOOTX64.efi` (`M036`, `9,728 B`), `0x745` ID map, `T1–T4`, `ResetSystem`, `R1–R11` (OVMF `256 MB`) | Boot supervisor & fondasi failover |
+| **Boot / Runtime Verification** | QEMU `q35` `-m 4M` | BIOS/Limine `-m 4M` (Primary & Secondary Recovery PASS); UEFI/OVMF `-m 256M` PASS | Bukti BIOS dan UEFI dipisahkan secara eksplisit |
 
 ---
 
 ## Hardware & Architecture Support
-- **Implemented & Tested on Host (`VERIFIED-ON-HOST`):** 32 Cargo members, `381/381 PASS`.
-- **Tested on QEMU (`VERIFIED-ON-VM`):** `x86_64-unknown-none` on QEMU `q35` (`10.2.50`, `-vga std`, `-m 4M` & `-m 256M`): `M0..M6`, APIC/MSI-X, GOP `1024x768x32`, RAMFS, ACPI MADT/MCFG, Limine module `ET_EXEC`, `ASL-KERNEL />_`.
+- **Implemented & Verified on Host (`VERIFIED-ON-HOST`):** Suite unit test `asl-kernel-core` (`43/43 PASS`), kompilasi release Primary `M032`, Secondary `asl-secondary-bin`, dan Stage-1 `M036`.
+- **Verified in QEMU BIOS/Limine (`-m 4M`):** Primary Kernel (`ASL-KERNEL>_`), Secondary Recovery Mode (`ASL-SEC-RECOVERY>`, `2,460 KB` usable), Ring 3 live `ET_EXEC`, syscalls (`SYS_EXIT`, `SYS_WRITE`, `SYS_YIELD`, `SYS_GETPID`, reserved `-3`), dan supervisor `#PF` Controlled Halt.
+- **Verified in QEMU UEFI/OVMF (`-m 256M`, `-smp 2`):** Stage-1 `M036` hash verification, `0x745` EFI Runtime ID map, `T1–T4`, `ResetSystem`, `S1–S5/S7/S9/R1–R11`, dan diagnostic panic-to-Secondary E2E (`M038`).
 - **Verified on Physical Hardware (`VERIFIED-ON-HARDWARE`):** **`0 devices`**.
-- **Planned / Not Yet Implemented:** Live `iretq` execution of external `/apps/hello-userspace` (`v1.0.7`), physical NICs (`e1000`/`igb`/`r8169`/Broadcom), AHCI DMA R/W, USB host/HID/MSC, GPU/DRM, Audio HDA/AC'97, Wi-Fi/BT, `AArch64` QEMU `virt`, `RV64GC`.
+- **Planned / Not Yet Implemented:** Automatic CPL3 fault recovery (`v1.0.8+`), USB `xHCI`/HID (`v1.0.8`), Display/Audio (`v1.0.9`), Multi-ISA (`AArch64`, `RISC-V`) & IOMMU/hardware certification (`v1.1.0`).
 
 ---
 
 ## Verification & Build Instructions
 
+> Catatan: Perintah di bawah adalah instruksi terdokumentasi; reproduktibilitas clean-room bit-for-bit belum diverifikasi secara independen pada misi dokumentasi ini.
+
 ```powershell
-# Host regression suite (31 lib suites / 32 Cargo members)
-cargo test --workspace --lib
+# Host unit test suite (asl-kernel-core)
+cargo test -p asl-kernel-core --lib
 
-# Bare-metal x86_64 check & release build (ensure RUSTFLAGS is unset)
-cargo check --workspace --target x86_64-unknown-none
-cargo build --package asl-kernel-bin --target x86_64-unknown-none --release
-
-# QEMU q35 visible boot test (minimum verified RAM: 4M)
-& "C:\Program Files\qemu\qemu-system-x86_64.exe" -machine q35 -vga std -m 4M -boot order=d -cdrom "C:\asl-v1.0.6\asl-kernel\target\asl-core-kernel.iso" -no-reboot
+# QEMU BIOS/Limine Ring 3 baseline test (exact 4 MB RAM)
+& "C:\Program Files\qemu\qemu-system-x86_64.exe" -machine q35 -vga std -m 4M -boot order=d -cdrom "C:\asl-v1.0.7\asl-kernel\asl-kernel\target\asl-core-kernel-v1.0.7-ring3-reloc-fix-test.iso" -no-reboot
 ```
 
+---
+
 ## Known Limitations
+- **CPL3 Page Fault:** Menggunakan Controlled Halt (`cli; hlt` pada `asl-hal/src/x86_fault.rs:485`); pemulihan otomatis CPL3 dan kelanjutan Shell ditunda ke versi berikutnya.
+- **Unsafe Legacy Helper:** `m3_3_user_fault_handler()` (`ctx.rip += 7`) berstatus **UNSAFE — DO NOT USE**.
+- **UEFI/OVMF `4 MB`:** Uji UEFI/OVMF tepat `4 MB` tidak mencapai eksekusi Stage-1 terkonfirmasi (COM1 0 byte; akar penyebab belum terbukti). Bukti BIOS/Limine `4 MB` tidak digeneralisasi ke UEFI `4 MB`.
+- **Normal Secondary BIOS `4 MB`:** Hanya **Secondary Recovery Mode** yang diuji pada BIOS/Limine `4 MB`; mode non-Recovery belum diuji terpisah.
+- **Production Panic Trigger:** Binary produksi `M032` tidak memiliki pemicu panic eksternal runtime. Uji E2E panic-to-Secondary diverifikasi memakai artefak diagnostik terisolasi `M038` pada OVMF `256 MB`, bukan produksi `M032`.
+- **Reproducibility:** Build clean-room bit-for-bit lintas host belum dibuktikan.
 - **Physical Hardware:** `VERIFIED-ON-HARDWARE = 0 devices`.
-- **Memory Floor:** `-m 3M` (`3072K`) fails with `0 B` serial; actual minimum verified RAM is **`4M` (`4096K`, `4,383 B` serial)**.
-- **Ring 3 Live Jump:** `/apps/hello-userspace` is validated via `LimineModuleRequest`; live `iretq` transition at `0x400000` is deferred to `v1.0.7`.
-- **Network:** No IPv4 fragmentation/reassembly or full RFC 9293 TCP congestion/window scaling.
+- **Release ISO Identity:** ISO baseline `asl-core-kernel-v1.0.7-ring3-reloc-fix-test.iso` belum disetujui secara final sebagai ISO rilis produksi.
+- **GitHub Remote:** Status remote GitHub belum diverifikasi; remote `origin` saat ini menunjuk ke workspace kanonik READ-ONLY `C:\asl` (jangan push ke `origin`).
+- **User-Verified Evidence (BIOS/Limine `4 MB`):**
+  - Primary Kernel: `docs/v1.0.7/evidence/ASL_V107_PRIMARY_4M_QEMU_SCREENDUMP.png` (`1024x768`, `10,225 B`, SHA-256 `250A0DFC2C118F14FC3363BCBCF29CD212F47D920279C9ED3950A4B490F618D5`, prompt `ASL-KERNEL>_`).
+  - Secondary Recovery Kernel: `asl-kernel/target/v107_sec_recovery_user_verify_4m.log` (`612 B`, SHA-256 `FA5F9E703CE067D40F8D0D53D147D47E536E2C07D93144115050A9FAB6325B9E`, prompt `ASL-SEC-RECOVERY>`; layar VGA hitam karena output serial COM1-only).
+  - Recovery Mode: Peran di dalam Dual-Role Secondary Kernel (`asl-secondary-bin`), bukan kernel/ISO ketiga terpisah (`V107_RECOVERY_MODE_USER_VERIFICATION_001_REPORT.md` tetap dipertahankan sebagai catatan historis).
 
-## Release Assets (Planned — Pending Publication Approval)
-Binary assets and verification screenshots (`asl-core-kernel.iso`, `asl-kernel` ELF, `SHA256SUMS.txt`, `RELEASE_NOTES_V1.0.6.md`, `ASL_V1.0.6_BOOT_SUCCESS.png`, `ASL_V1.0.6_SHELL_RUNTIME.png`, `ASL_V1.0.6_SERIAL_VERIFICATION.png`) will be published under the GitHub Release **Assets** section after explicit approval.
+---
 
+## Release Assets (Proposed — Pending Publication Authorization)
+Aset rilis produksi yang diusulkan (checksum terverifikasi di `SHA256SUMS.txt`; **belum dipublikasikan**):
+- **Distribusi Utama (BIOS `4 MB` & UEFI `256 MB` langsung):** `target/asl-core-kernel-v1.0.7-unified.iso` (`4,976,640 B` / `4.75 MiB`, SHA-256 `C5F4B1356ED71B851C970157BF2F0FBA583B60F01585C40782757828D625265F`)
+- **Distribusi Opsional (khusus pengawasan `M036` Stage-1 & fail-closed A/B/C):** `target/v107_esp_hello_module_fix.img` (`67,055,616 B` / `63.95 MiB`, SHA-256 `998604EF44BF4D89615A894EF94CF85825A5B8FEE16FA11D11FD3432ACBEB8B2`)
+- **Binary Produksi:**
+  - `target/efi_m032_cargo/x86_64-unknown-none/release/asl-kernel` (Primary ELF `M032`, `527,184 B`)
+  - `target/stage1_m036_cargo/x86_64-unknown-uefi/release/BOOTX64.efi` (Stage-1 Supervisor `M036`, `9,728 B`)
+  - `asl-kernel/asl-secondary-bin/target/x86_64-unknown-none/release/asl-secondary-kernel` (Secondary Dual-Role ELF, `41,528 B`)
+  - `asl-kernel/target/iso_root/EFI/BOOT/BOOTX64.EFI` (`LIMINE.EFI`, `385,024 B`)
+- **Dokumentasi:** `README.md`, `RELEASE_NOTES_V1.0.7.md`, `SHA256SUMS.txt`, `LICENSE`

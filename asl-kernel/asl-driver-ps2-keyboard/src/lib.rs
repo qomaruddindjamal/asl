@@ -95,6 +95,9 @@ pub struct Ps2Keyboard {
     pub ring_buffer: KeyboardRingBuffer,
     pub irq_queue: LockFreeScancodeQueue<64>,
     pub extended_scancode: bool,
+    pending_bytes: [u8; 4],
+    pending_len: usize,
+    pending_idx: usize,
 }
 
 impl Ps2Keyboard {
@@ -104,6 +107,9 @@ impl Ps2Keyboard {
             ring_buffer: KeyboardRingBuffer::new(),
             irq_queue: LockFreeScancodeQueue::new(),
             extended_scancode: false,
+            pending_bytes: [0; 4],
+            pending_len: 0,
+            pending_idx: 0,
         }
     }
 
@@ -124,8 +130,28 @@ impl Ps2Keyboard {
 
         if self.extended_scancode {
             self.extended_scancode = false;
-            // Abaikan sementara tombol navigasi extended (arrow/page keys)
-            return None;
+            // Ignore extended break (key-release) codes so no duplicate/spurious events are emitted.
+            if (scancode & 0x80) != 0 {
+                return None;
+            }
+            let seq: &[u8] = match scancode {
+                0x4B => b"[D",  // Left
+                0x4D => b"[C",  // Right
+                0x48 => b"[A",  // Up
+                0x50 => b"[B",  // Down
+                0x47 => b"[H",  // Home
+                0x4F => b"[F",  // End
+                0x53 => b"[3~", // Delete
+                _ => return None,
+            };
+            self.pending_len = seq.len();
+            self.pending_idx = 0;
+            let mut i = 0;
+            while i < seq.len() {
+                self.pending_bytes[i] = seq[i];
+                i += 1;
+            }
+            return Some(0x1B); // ESC
         }
 
         let is_break = (scancode & 0x80) != 0;
@@ -231,7 +257,24 @@ impl Ps2Keyboard {
 
     /// Polling hardware non-blocking: membaca data port 0x60 hanya jika port 0x64 bit 0 menyala
     #[cfg(target_arch = "x86_64")]
+    /// Pop next queued ANSI escape byte from an extended key press, if any.
+    pub fn pop_pending_byte(&mut self) -> Option<u8> {
+        if self.pending_idx < self.pending_len {
+            let b = self.pending_bytes[self.pending_idx];
+            self.pending_idx += 1;
+            if self.pending_idx == self.pending_len {
+                self.pending_idx = 0;
+                self.pending_len = 0;
+            }
+            return Some(b);
+        }
+        None
+    }
+
     pub unsafe fn poll_hardware(&mut self) -> Option<u8> {
+        if let Some(b) = self.pop_pending_byte() {
+            return Some(b);
+        }
         let status: u8;
         core::arch::asm!(
             "in al, dx",

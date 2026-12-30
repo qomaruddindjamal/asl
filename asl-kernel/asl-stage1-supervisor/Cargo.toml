@@ -1,0 +1,15 @@
+[package]
+name = "asl-stage1-supervisor"
+version = "1.0.7"
+edition = "2021"
+
+[[bin]]
+name = "BOOTX64"
+path = "src/main.rs"
+
+[workspace]
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"

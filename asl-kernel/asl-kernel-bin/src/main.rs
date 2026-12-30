@@ -49,6 +49,20 @@ pub struct LimineMemmapResponse {
 }
 
 #[repr(C)]
+#[repr(C)]
+pub struct LimineEfiSystemTableResponse {
+    pub revision: u64,
+    pub address: u64,
+}
+
+#[repr(C)]
+pub struct LimineEfiSystemTableRequest {
+    pub id: [u64; 4],
+    pub revision: u64,
+    pub response: *const LimineEfiSystemTableResponse,
+}
+unsafe impl Sync for LimineEfiSystemTableRequest {}
+
 pub struct LimineMemmapRequest {
     pub id: [u64; 4],
     pub revision: u64,
@@ -167,6 +181,27 @@ static REQUESTS_START_MARKER: [u64; 4] = [
 #[used]
 #[link_section = ".limine_requests"]
 static mut BASE_REVISION: [u64; 3] = [0xf9562b2d5c95a6c8, 0x6a7b384944536bdc, 2];
+
+#[used]
+#[link_section = ".limine_requests"]
+static mut EFI_MEMMAP_REQUEST: LimineEfiMemmapRequest = LimineEfiMemmapRequest {
+    id: [0xc7b1dd30df4c8b88, 0x0a82e883a194f07b, 0x7df62a431d6872d5, 0xa4fcdfb3e57306c8],
+    revision: 0,
+    response: core::ptr::null(),
+};
+
+#[used]
+#[link_section = ".limine_requests"]
+static mut EFI_SYSTEM_TABLE_REQUEST: LimineEfiSystemTableRequest = LimineEfiSystemTableRequest {
+    id: [
+        0xc7b1dd30df4c8b88,
+        0x0a82e883a194f07b,
+        0x5ceba5163eaaf6d6,
+        0x0a6981610cf65fcc,
+    ],
+    revision: 0,
+    response: core::ptr::null(),
+};
 
 #[used]
 #[link_section = ".limine_requests"]
@@ -651,6 +686,7 @@ static AP_ONLINE_COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::Atom
     }
 
     unsafe {
+        init_efi_runtime_identity_mapping();
         let smp_resp = core::ptr::read_volatile(core::ptr::addr_of!(SMP_REQUEST.response));
         if !smp_resp.is_null() {
             let bsp_lapic = (*smp_resp).bsp_lapic_id;
@@ -733,7 +769,10 @@ static AP_ONLINE_COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::Atom
                 if !f.address.is_null() && f.size > 0 {
                     let slice = unsafe { core::slice::from_raw_parts(f.address, f.size as usize) };
                     match asl_kernel_core::validate_et_exec_module(slice) {
-                        Ok(_entry) => SERIAL.write_str("[ASL-ELF64] ET_EXEC VALIDATED & LOADED\n"),
+                        Ok(_entry) => {
+                            asl_kernel_core::set_limine_module_elf(f.address, f.size as usize);
+                            SERIAL.write_str("[ASL-ELF64] ET_EXEC VALIDATED & LOADED\n");
+                        }
                         Err(e) => {
                             SERIAL.write_str("[ASL-ELF64] INVALID MODULE: ");
                             SERIAL.write_str(e);
@@ -752,8 +791,260 @@ static AP_ONLINE_COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::Atom
 
     // Lompat ke Entry Point Resmi ASL Core Microkernel
     unsafe {
+        let efi_resp = core::ptr::read_volatile(core::ptr::addr_of!(EFI_SYSTEM_TABLE_REQUEST.response));
+        if !efi_resp.is_null() {
+            let st_addr = (*efi_resp).address;
+            if st_addr != 0 && (st_addr & 0x7) == 0 {
+                asl_kernel_core::set_efi_system_table_ptr(st_addr);
+            }
+        }
+        let efi_mm_resp = core::ptr::read_volatile(core::ptr::addr_of!(EFI_MEMMAP_REQUEST.response));
+        if efi_mm_resp.is_null() {
+            diag_com1_str("[ASL-EFI-DIAG] EFI_MEMMAP=ABSENT\n");
+        } else {
+            let mm_ptr = (*efi_mm_resp).memmap;
+            let mm_sz = (*efi_mm_resp).memmap_size as usize;
+            let d_sz = (*efi_mm_resp).desc_size as usize;
+            let d_ver = (*efi_mm_resp).desc_version;
+            diag_com1_str("[ASL-EFI-DIAG] EFI_MEMMAP=PRESENT ver=0x"); diag_com1_hex64(d_ver);
+            diag_com1_str(" desc_size=0x"); diag_com1_hex64(d_sz as u64);
+            diag_com1_str(" total_bytes=0x"); diag_com1_hex64(mm_sz as u64); diag_com1_str("\n");
+            if !mm_ptr.is_null() && d_sz >= 40 && mm_sz >= d_sz {
+                let mut off: usize = 0;
+                let mut rt_count: u64 = 0;
+                while off + d_sz <= mm_sz {
+                    let p = mm_ptr.add(off);
+                    let typ = core::ptr::read_unaligned(p as *const u32);
+                    let pstart = core::ptr::read_unaligned(p.add(8) as *const u64);
+                    let vstart = core::ptr::read_unaligned(p.add(16) as *const u64);
+                    let pages = core::ptr::read_unaligned(p.add(24) as *const u64);
+                    let attr = core::ptr::read_unaligned(p.add(32) as *const u64);
+                    if (attr & 0x8000_0000_0000_0000) != 0 || typ == 5 || typ == 6 {
+                        diag_com1_str("[ASL-EFI-DESC] typ=0x"); diag_com1_hex64(typ as u64);
+                        diag_com1_str(" phys=0x"); diag_com1_hex64(pstart);
+                        diag_com1_str(" virt=0x"); diag_com1_hex64(vstart);
+                        diag_com1_str(" pages=0x"); diag_com1_hex64(pages);
+                        diag_com1_str(" attr=0x"); diag_com1_hex64(attr); diag_com1_str("\n");
+                        rt_count += 1;
+                    }
+                    off += d_sz;
+                }
+                diag_com1_str("[ASL-EFI-DIAG] EFI_RUNTIME_DESC_COUNT=0x"); diag_com1_hex64(rt_count); diag_com1_str("\n");
+            }
+        }
+        let cr3_val: u64; let cr4_val: u64;
+        core::arch::asm!("mov {}, cr3", out(reg) cr3_val, options(nomem, nostack, preserves_flags));
+        core::arch::asm!("mov {}, cr4", out(reg) cr4_val, options(nomem, nostack, preserves_flags));
+        diag_com1_str("[ASL-CR3-DIAG] CR3=0x"); diag_com1_hex64(cr3_val);
+        diag_com1_str(" CR4=0x"); diag_com1_hex64(cr4_val); diag_com1_str("\n");
+        if !efi_resp.is_null() {
+            let st_a = (*efi_resp).address;
+            diag_com1_str("[ASL-CR3-DIAG] ST=0x"); diag_com1_hex64(st_a); diag_com1_str("\n");
+            let hhdm_base = 0xFFFF_8000_0000_0000u64;
+            if diag_walk_4level("ST", st_a, cr3_val, hhdm_base).is_some() {
+                let st_sig = core::ptr::read_volatile(st_a as *const u64);
+                let rs_a = core::ptr::read_volatile((st_a + 0x58) as *const u64);
+                diag_com1_str("[ASL-WALK] ST_SIG=0x"); diag_com1_hex64(st_sig); diag_com1_str(" RS=0x"); diag_com1_hex64(rs_a); diag_com1_str("\n");
+                let rs_va = if rs_a < hhdm_base { hhdm_base + rs_a } else { rs_a };
+                if diag_walk_4level("RS", rs_va, cr3_val, hhdm_base).is_some() {
+                    let rs_sig = core::ptr::read_volatile(rs_va as *const u64);
+                    let sv = core::ptr::read_volatile((rs_va + 0x58) as *const u64);
+                    let rst = core::ptr::read_volatile((rs_va + 0x68) as *const u64);
+                    diag_com1_str("[ASL-WALK] RS_SIG=0x"); diag_com1_hex64(rs_sig); diag_com1_str("\n");
+                    let sv_va = if sv < hhdm_base { hhdm_base + sv } else { sv };
+                    let rst_va = if rst < hhdm_base { hhdm_base + rst } else { rst };
+                    let _ = diag_walk_4level("SetVariable", sv_va, cr3_val, hhdm_base);
+                    let _ = diag_walk_4level("ResetSystem", rst_va, cr3_val, hhdm_base);
+                }
+            }
+        }
         asl_kernel_core::_asl_kernel_entry(handover_ptr);
     }
 }
 
 // Panic handler disediakan oleh crate dependency `asl-kernel-core`
+
+#[inline(always)]
+unsafe fn diag_outb(port: u16, val: u8) {
+    core::arch::asm!("out dx, al", in("dx") port, in("al") val, options(nomem, nostack, preserves_flags));
+}
+#[inline(always)]
+unsafe fn diag_inb(port: u16) -> u8 {
+    let v: u8;
+    core::arch::asm!("in al, dx", out("al") v, in("dx") port, options(nomem, nostack, preserves_flags));
+    v
+}
+fn diag_com1_byte(b: u8) {
+    unsafe {
+        let mut t = 100_000u32;
+        while (diag_inb(0x3F8 + 5) & 0x20) == 0 && t > 0 { core::hint::spin_loop(); t -= 1; }
+        diag_outb(0x3F8, b);
+    }
+}
+fn diag_com1_str(s: &str) {
+    for b in s.bytes() { if b == b'\n' { diag_com1_byte(b'\r'); } diag_com1_byte(b); }
+}
+fn diag_com1_hex64(val: u64) {
+    let hex = b"0123456789ABCDEF";
+    for i in (0..16).rev() { diag_com1_byte(hex[((val >> (i * 4)) & 0xF) as usize]); }
+}
+#[repr(C)]
+pub struct LimineEfiMemmapResponse {
+    pub revision: u64,
+    pub memmap: *const u8,
+    pub memmap_size: u64,
+    pub desc_size: u64,
+    pub desc_version: u64,
+}
+#[repr(C)]
+pub struct LimineEfiMemmapRequest {
+    pub id: [u64; 4],
+    pub revision: u64,
+    pub response: *const LimineEfiMemmapResponse,
+}
+unsafe impl Sync for LimineEfiMemmapRequest {}
+unsafe fn diag_walk_4level(label: &str, vaddr: u64, cr3: u64, hhdm: u64) -> Option<u64> {
+    let pml4_i = ((vaddr >> 39) & 0x1FF) as usize;
+    let pdpt_i = ((vaddr >> 30) & 0x1FF) as usize;
+    let pd_i   = ((vaddr >> 21) & 0x1FF) as usize;
+    let pt_i   = ((vaddr >> 12) & 0x1FF) as usize;
+    let pml4 = (hhdm + (cr3 & 0x000F_FFFF_FFFF_F000)) as *const u64;
+    let e4 = core::ptr::read_volatile(pml4.add(pml4_i));
+    if (e4 & 1) == 0 {
+        diag_com1_str("[ASL-WALK] "); diag_com1_str(label); diag_com1_str(" VA=0x"); diag_com1_hex64(vaddr); diag_com1_str(" NOT_PRESENT(PML4)\n");
+        return None;
+    }
+    let pdpt = (hhdm + (e4 & 0x000F_FFFF_FFFF_F000)) as *const u64;
+    let e3 = core::ptr::read_volatile(pdpt.add(pdpt_i));
+    if (e3 & 1) == 0 {
+        diag_com1_str("[ASL-WALK] "); diag_com1_str(label); diag_com1_str(" VA=0x"); diag_com1_hex64(vaddr); diag_com1_str(" NOT_PRESENT(PDPT)\n");
+        return None;
+    }
+    if (e3 & 0x80) != 0 {
+        let pa = (e3 & 0x000F_FFFF_C000_0000) | (vaddr & 0x3FFF_FFFF);
+        diag_com1_str("[ASL-WALK] "); diag_com1_str(label); diag_com1_str(" VA=0x"); diag_com1_hex64(vaddr);
+        diag_com1_str(" PA=0x"); diag_com1_hex64(pa); diag_com1_str(" 1G FL=0x"); diag_com1_hex64(e3); diag_com1_str("\n");
+        return Some(pa);
+    }
+    let pd = (hhdm + (e3 & 0x000F_FFFF_FFFF_F000)) as *const u64;
+    let e2 = core::ptr::read_volatile(pd.add(pd_i));
+    if (e2 & 1) == 0 {
+        diag_com1_str("[ASL-WALK] "); diag_com1_str(label); diag_com1_str(" VA=0x"); diag_com1_hex64(vaddr); diag_com1_str(" NOT_PRESENT(PD)\n");
+        return None;
+    }
+    if (e2 & 0x80) != 0 {
+        let pa = (e2 & 0x000F_FFFF_FFE0_0000) | (vaddr & 0x1F_FFFF);
+        diag_com1_str("[ASL-WALK] "); diag_com1_str(label); diag_com1_str(" VA=0x"); diag_com1_hex64(vaddr);
+        diag_com1_str(" PA=0x"); diag_com1_hex64(pa); diag_com1_str(" 2M FL=0x"); diag_com1_hex64(e2); diag_com1_str("\n");
+        return Some(pa);
+    }
+    let pt = (hhdm + (e2 & 0x000F_FFFF_FFFF_F000)) as *const u64;
+    let e1 = core::ptr::read_volatile(pt.add(pt_i));
+    if (e1 & 1) == 0 {
+        diag_com1_str("[ASL-WALK] "); diag_com1_str(label); diag_com1_str(" VA=0x"); diag_com1_hex64(vaddr); diag_com1_str(" NOT_PRESENT(PT)\n");
+        return None;
+    }
+    let pa = (e1 & 0x000F_FFFF_FFFF_F000) | (vaddr & 0xFFF);
+    diag_com1_str("[ASL-WALK] "); diag_com1_str(label); diag_com1_str(" VA=0x"); diag_com1_hex64(vaddr);
+    diag_com1_str(" PA=0x"); diag_com1_hex64(pa); diag_com1_str(" 4K FL=0x"); diag_com1_hex64(e1); diag_com1_str("\n");
+    Some(pa)
+}
+#[repr(C, align(4096))]
+struct EfiPtPage([u64; 512]);
+static mut EFI_PT_POOL: [EfiPtPage; 32] = [const { EfiPtPage([0u64; 512]) }; 32];
+static mut EFI_PT_USED: usize = 0;
+
+unsafe fn alloc_efi_pt_page() -> Option<u64> {
+    let idx = EFI_PT_USED;
+    if idx >= 32 { return None; }
+    EFI_PT_USED = idx + 1;
+    let va = core::ptr::addr_of_mut!(EFI_PT_POOL[idx]) as u64;
+    let h = &*(&raw const ASL_HANDOVER_STORAGE);
+    let pa = va.checked_sub(h.kernel_virtual_base)?.checked_add(h.kernel_physical_base)?;
+    if (pa & 0xFFF) != 0 { return None; }
+    Some(pa)
+}
+
+unsafe fn map_efi_id_4k(cr3: u64, hhdm: u64, pa: u64, flags: u64) -> bool {
+    let pml4_i = ((pa >> 39) & 0x1FF) as usize;
+    let pdpt_i = ((pa >> 30) & 0x1FF) as usize;
+    let pd_i   = ((pa >> 21) & 0x1FF) as usize;
+    let pt_i   = ((pa >> 12) & 0x1FF) as usize;
+    let pml4 = (hhdm + (cr3 & 0x000F_FFFF_FFFF_F000)) as *mut u64;
+    let mut e4 = core::ptr::read_volatile(pml4.add(pml4_i));
+    if (e4 & 1) == 0 {
+        let n = match alloc_efi_pt_page() { Some(v) => v, None => return false };
+        e4 = n | 0x03;
+        core::ptr::write_volatile(pml4.add(pml4_i), e4);
+    }
+    let pdpt = (hhdm + (e4 & 0x000F_FFFF_FFFF_F000)) as *mut u64;
+    let mut e3 = core::ptr::read_volatile(pdpt.add(pdpt_i));
+    if (e3 & 1) == 0 {
+        let n = match alloc_efi_pt_page() { Some(v) => v, None => return false };
+        e3 = n | 0x03;
+        core::ptr::write_volatile(pdpt.add(pdpt_i), e3);
+    } else if (e3 & 0x80) != 0 { return true; }
+    let pd = (hhdm + (e3 & 0x000F_FFFF_FFFF_F000)) as *mut u64;
+    let mut e2 = core::ptr::read_volatile(pd.add(pd_i));
+    if (e2 & 1) == 0 {
+        let n = match alloc_efi_pt_page() { Some(v) => v, None => return false };
+        e2 = n | 0x03;
+        core::ptr::write_volatile(pd.add(pd_i), e2);
+    } else if (e2 & 0x80) != 0 { return true; }
+    let pt = (hhdm + (e2 & 0x000F_FFFF_FFFF_F000)) as *mut u64;
+    core::ptr::write_volatile(pt.add(pt_i), (pa & 0x000F_FFFF_FFFF_F000) | flags);
+    true
+}
+
+unsafe fn init_efi_runtime_identity_mapping() {
+    const HHDM: u64 = 0xFFFF_8000_0000_0000;
+    const NX: u64 = 1u64 << 63;
+    const PWT: u64 = 1u64 << 3;
+    const PCD: u64 = 1u64 << 4;
+    let efi_mm_resp = core::ptr::read_volatile(core::ptr::addr_of!(EFI_MEMMAP_REQUEST.response));
+    if efi_mm_resp.is_null() { return; }
+    let mm_ptr = (*efi_mm_resp).memmap;
+    let mm_sz = (*efi_mm_resp).memmap_size as usize;
+    let d_sz = (*efi_mm_resp).desc_size as usize;
+    if mm_ptr.is_null() || d_sz < 40 || mm_sz < d_sz { return; }
+    let cr3: u64;
+    core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
+    let mut off = 0usize;
+    let mut mapped: u64 = 0;
+    while off + d_sz <= mm_sz {
+        let p = mm_ptr.add(off);
+        let typ = core::ptr::read_unaligned(p as *const u32);
+        let pstart = core::ptr::read_unaligned(p.add(8) as *const u64);
+        let pages = core::ptr::read_unaligned(p.add(24) as *const u64);
+        let attr = core::ptr::read_unaligned(p.add(32) as *const u64);
+        if (attr & 0x8000_0000_0000_0000) != 0 || typ == 5 || typ == 6 {
+            if typ == 5 && pages > 0 {
+                if let Some(bytes) = pages.checked_mul(4096) {
+                    if let Some(end_excl) = pstart.checked_add(bytes) {
+                        asl_kernel_core::set_efi_runtime_code_range(pstart, end_excl);
+                    }
+                }
+            }
+            let flags = if typ == 5 {
+                0x01 // Runtime Code: P=1, RW=0, US=0, NX=0, WB (PA0)
+            } else if typ == 0x0B {
+                0x03 | PWT | PCD | NX // MMIO: P=1, RW=1, US=0, UC (PA3), NX=1
+            } else {
+                0x03 | NX // Runtime Data: P=1, RW=1, US=0, NX=1, WB (PA0)
+            };
+            let mut i = 0u64;
+            while i < pages {
+                if let Some(pa) = pstart.checked_add(i * 4096) {
+                    if !map_efi_id_4k(cr3, HHDM, pa, flags) { return; }
+                    mapped += 1;
+                }
+                i += 1;
+            }
+        }
+        off += d_sz;
+    }
+    if mapped > 0 {
+        core::arch::asm!("mov cr3, {}", in(reg) cr3, options(nomem, nostack));
+        diag_com1_str("[ASL-EFI-IDMAP] OK pages=0x"); diag_com1_hex64(mapped); diag_com1_str("\n");
+    }
+}

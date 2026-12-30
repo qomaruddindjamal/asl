@@ -2089,7 +2089,11 @@ impl CockpitShell {
         match self.edit(c) {
             Edit::Inserted => (Echo::Char(c), None),
             Edit::Removed => (Echo::Backspace, None),
-            Edit::RemovedForward => (Echo::None, None),
+            Edit::RemovedForward => {
+                let hapus = self.echo_len;
+                self.echo_len = self.line_len;
+                (Echo::Rewrite(hapus), None)
+            }
             Edit::Ignored => (Echo::None, None),
             Edit::Replaced(hapus) => (Echo::Rewrite(hapus), None),
             Edit::CandidateList => (Echo::Candidates, None),
@@ -3208,7 +3212,8 @@ mod tests {
             assert_eq!(shell.handle_input(*b), (Echo::None, None));
         }
         for b in b"\x1B[3~" {
-            assert_eq!(shell.handle_input(*b), (Echo::None, None));
+            let expected = if *b == b'~' { Echo::Rewrite(2) } else { Echo::None };
+            assert_eq!(shell.handle_input(*b), (expected, None));
         }
         assert_eq!(shell.current_line(), "c");
     }
@@ -3985,7 +3990,7 @@ mod tests {
         // Home lalu Delete (ESC [ 3 ~): penumpukan digit tidak merusak Delete.
         assert_eq!(tekan_sekuens(&mut shell, b"\x1B[H"), Echo::None);
         assert_eq!(shell.cursor_pos, 0);
-        assert_eq!(tekan_sekuens(&mut shell, b"\x1B[3~"), Echo::None);
+        assert_eq!(tekan_sekuens(&mut shell, b"\x1B[3~"), Echo::Rewrite(4));
         assert_eq!(shell.current_line(), "elp");
 
         // Tombol fungsi lain dikenal tapi belum dipakai (backlog F2-F12).
@@ -4041,14 +4046,14 @@ mod tests {
         }
         assert_eq!(shell.current_line(), "b");
         assert_eq!(
-            shell.echo_len, 2,
-            "hapus-maju tidak mengurangi yang tercetak"
+            shell.echo_len, 1,
+            "hapus-maju menyelaraskan echo_len setelah Rewrite"
         );
         // Riwayat kosong -> panah atas tidak menyentuh hitungan.
         shell.handle_input(b'\x1B');
         shell.handle_input(b'[');
         shell.handle_input(b'A');
-        assert_eq!(shell.echo_len, 2);
+        assert_eq!(shell.echo_len, 1);
         // ENTER menghapus hitungan bersama barisnya.
         shell.handle_input(b'\n');
         assert_eq!(shell.echo_len, 0);
@@ -4198,5 +4203,50 @@ mod m3_diag_tests {
         let n = snap.format_summary(&mut buf);
         let text = core::str::from_utf8(&buf[..n]).unwrap();
         assert_eq!(text, "DMA=READY VTD=ON NPU_Q=3 NPU_DONE=42 CCTV_VPU_LOCK=2");
+    }
+}
+
+#[cfg(test)]
+mod v107_history_edit_tests {
+    use super::*;
+
+    fn type_bytes(shell: &mut CockpitShell, bytes: &[u8]) {
+        for &b in bytes {
+            let _ = shell.handle_input(b);
+        }
+    }
+
+    #[test]
+    fn test_up_recall_replace_c20_with_t() {
+        let mut shell = CockpitShell::new();
+        type_bytes(&mut shell, b"ping -c 20 8.8.8.8\r");
+        shell.catat_riwayat_terakhir();
+
+        // Press Up (ESC [ A)
+        type_bytes(&mut shell, b"\x1b[A");
+        assert_eq!(shell.current_line(), "ping -c 20 8.8.8.8");
+
+        // Move Home (ESC [ H), advance past "ping -", delete "c 20", insert "t"
+        type_bytes(&mut shell, b"\x1b[H");
+        type_bytes(&mut shell, b"\x1b[C\x1b[C\x1b[C\x1b[C\x1b[C\x1b[C");
+        type_bytes(&mut shell, b"\x1b[3~\x1b[3~\x1b[3~\x1b[3~");
+        type_bytes(&mut shell, b"t\r");
+        assert_eq!(shell.last_submitted(), "ping -t 8.8.8.8");
+    }
+
+    #[test]
+    fn test_up_recall_backspace_and_down_empty() {
+        let mut shell = CockpitShell::new();
+        type_bytes(&mut shell, b"ping -c 20 8.8.8.8\r");
+        shell.catat_riwayat_terakhir();
+
+        type_bytes(&mut shell, b"\x1b[A");
+        assert_eq!(shell.current_line(), "ping -c 20 8.8.8.8");
+        type_bytes(&mut shell, b"\x08\x08");
+        assert_eq!(shell.current_line(), "ping -c 20 8.8.8");
+
+        // Down returns to empty draft
+        type_bytes(&mut shell, b"\x1b[B");
+        assert_eq!(shell.current_line(), "");
     }
 }

@@ -120,7 +120,7 @@ pub static mut STATIC_TSS: TaskStateSegment = TaskStateSegment::empty();
 /// 8 (0x40): 64-bit TSS High
 #[repr(C, align(16))]
 pub struct GdtTable {
-    pub entries: [u64; 9],
+    pub entries: [u64; 11],
 }
 
 pub static mut STATIC_GDT: GdtTable = GdtTable {
@@ -134,6 +134,8 @@ pub static mut STATIC_GDT: GdtTable = GdtTable {
         0x0000_9200_0000_0000,               // 0x30: 64-bit Kernel Data
         0,                                   // 0x38: TSS Low (diisi saat inisialisasi)
         0,                                   // 0x40: TSS High (diisi saat inisialisasi)
+        0x0000_F200_0000_0000,               // 0x48: 64-bit User Data (DPL=3, P=1, W=1) -> USER_DS=0x4B
+        0x0020_FA00_0000_0000,               // 0x50: 64-bit User Code (DPL=3, L=1, P=1, R=1) -> USER_CS=0x53
     ],
 };
 

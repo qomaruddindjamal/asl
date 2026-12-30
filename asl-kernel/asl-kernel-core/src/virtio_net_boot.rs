@@ -250,7 +250,7 @@ pub fn probe_and_init_virtio_net<T: PciConfigTransport>(
 
         // Poll TX used ring
         let mut tx_done = false;
-        for _ in 0..5_000_000 {
+        for _ in 0..250_000 {
             fence(Ordering::SeqCst);
             if core::ptr::read_volatile(&raw const TX_RING.used_idx) >= 1 {
                 tx_done = true;
@@ -268,7 +268,7 @@ pub fn probe_and_init_virtio_net<T: PciConfigTransport>(
 
         // Poll RX used ring for QEMU SLIRP ARP Reply
         let mut rx_done = false;
-        for _ in 0..10_000_000 {
+        for _ in 0..250_000 {
             fence(Ordering::SeqCst);
             if core::ptr::read_volatile(&raw const RX_RING.used_idx) >= 1 {
                 rx_done = true;
@@ -335,7 +335,7 @@ pub fn probe_and_init_virtio_net<T: PciConfigTransport>(
                                                 TX_RING.avail_idx = 2;
                                                 outw(ioport + 0x10, 1);
 
-                                                for _ in 0..5_000_000 {
+                                                for _ in 0..250_000 {
                                                     fence(Ordering::SeqCst);
                                                     if core::ptr::read_volatile(&raw const TX_RING.used_idx) >= 2 {
                                                         early_serial_write_str("[ASL-DNS] UDP TX (10.0.2.3:53, len=");
@@ -347,7 +347,7 @@ pub fn probe_and_init_virtio_net<T: PciConfigTransport>(
                                                 }
 
                                                 let mut dns_rx = false;
-                                                for _ in 0..20_000_000 {
+                                                for _ in 0..250_000 {
                                                     fence(Ordering::SeqCst);
                                                     if core::ptr::read_volatile(&raw const RX_RING.used_idx) >= 2 {
                                                         dns_rx = true;
@@ -429,7 +429,7 @@ pub fn probe_and_init_virtio_net<T: PciConfigTransport>(
                                                             TX_RING.avail_idx = 3;
                                                             outw(ioport + 0x10, 1);
 
-                                                            for _ in 0..20_000_000 {
+                                                            for _ in 0..250_000 {
                                                                 fence(Ordering::SeqCst);
                                                                 if core::ptr::read_volatile(&raw const TX_RING.used_idx) >= 3 {
                                                                     early_serial_write_str("[ASL-ICMP] ECHO REQUEST SENT (10.0.2.2, id=0x4242, seq=1)\n");
@@ -439,7 +439,7 @@ pub fn probe_and_init_virtio_net<T: PciConfigTransport>(
                                                             }
 
                                                             let mut icmp_rx = false;
-                                                            for _ in 0..20_000_000 {
+                                                            for _ in 0..250_000 {
                                                                 fence(Ordering::SeqCst);
                                                                 if core::ptr::read_volatile(&raw const RX_RING.used_idx) >= 3 {
                                                                     icmp_rx = true;
@@ -491,7 +491,7 @@ pub fn probe_and_init_virtio_net<T: PciConfigTransport>(
                                                                             TX_RING.avail_idx = 4;
                                                                             outw(ioport + 0x10, 1);
 
-                                                                            for _ in 0..20_000_000 {
+                                                                            for _ in 0..500_000 {
                                                                                 fence(Ordering::SeqCst);
                                                                                 if core::ptr::read_volatile(&raw const TX_RING.used_idx) >= 4 {
                                                                                     early_serial_write_str("[ASL-DHCP] DISCOVER SENT\n");
@@ -501,7 +501,7 @@ pub fn probe_and_init_virtio_net<T: PciConfigTransport>(
                                                                             }
 
                                                                             let mut offer_rx = false;
-                                                                            for _ in 0..20_000_000 {
+                                                                            for _ in 0..500_000 {
                                                                                 fence(Ordering::SeqCst);
                                                                                 if core::ptr::read_volatile(&raw const RX_RING.used_idx) >= 4 {
                                                                                     offer_rx = true;
@@ -535,7 +535,7 @@ pub fn probe_and_init_virtio_net<T: PciConfigTransport>(
                                                                                                                         TX_RING.avail_idx = 5;
                                                                                                                         outw(ioport + 0x10, 1);
 
-                                                                                                                        for _ in 0..20_000_000 {
+                                                                                                                        for _ in 0..500_000 {
                                                                                                                             fence(Ordering::SeqCst);
                                                                                                                             if core::ptr::read_volatile(&raw const TX_RING.used_idx) >= 5 {
                                                                                                                                 early_serial_write_str("[ASL-DHCP] REQUEST SENT\n");
@@ -543,7 +543,7 @@ pub fn probe_and_init_virtio_net<T: PciConfigTransport>(
                                                                                                                             }
                                                                                                                             core::hint::spin_loop();
                                                                                                                         }
-                                                                                                                        for _ in 0..20_000_000 {
+                                                                                                                        for _ in 0..500_000 {
                                                                                                                             fence(Ordering::SeqCst);
                                                                                                                             if core::ptr::read_volatile(&raw const RX_RING.used_idx) >= 5 {
                                                                                                                                 let alen = core::ptr::read_volatile(&raw const RX_RING.used_ring[4].len) as usize;
@@ -594,7 +594,7 @@ pub fn probe_and_init_virtio_net<T: PciConfigTransport>(
                                                                                 fence(Ordering::SeqCst);
                                                                                 TX_RING.avail_idx = (slot_idx + 1) as u16;
                                                                                 outw(ioport + 0x10, 1);
-                                                                                for _ in 0..20_000_000 {
+                                                                                for _ in 0..500_000 {
                                                                                     fence(Ordering::SeqCst);
                                                                                     if core::ptr::read_volatile(&raw const TX_RING.used_idx) >= (slot_idx + 1) as u16 {
                                                                                         return true;
@@ -619,7 +619,7 @@ pub fn probe_and_init_virtio_net<T: PciConfigTransport>(
 
                                                                 if send_tcp(1000, 0, TCP_FLAG_SYN, &[], 5) {
                                                                     early_serial_write_str("[ASL-TCP] SYN SENT (10.0.2.2:18080)\n");
-                                                                    for _ in 0..20_000_000 {
+                                                                    for _ in 0..500_000 {
                                                                         fence(Ordering::SeqCst);
                                                                         while syn_rx != core::ptr::read_volatile(&raw const RX_RING.used_idx) {
                                                                             fence(Ordering::Acquire);
@@ -648,7 +648,7 @@ pub fn probe_and_init_virtio_net<T: PciConfigTransport>(
                                                                                                             early_serial_write_str("[ASL-TCP] PAYLOAD SENT (ASL-TCP-PING)\n");
                                                                                                             let mut next_rx = core::ptr::read_volatile(&raw const RX_RING.used_idx);
                                                                                                             let mut payload_ok = false;
-                                                                                                            for _ in 0..20_000_000 {
+                                                                                                            for _ in 0..500_000 {
                                                                                                                 fence(Ordering::SeqCst);
                                                                                                                 let u_idx = core::ptr::read_volatile(&raw const RX_RING.used_idx);
                                                                                                                 while next_rx < u_idx {
@@ -719,7 +719,38 @@ pub fn probe_and_init_virtio_net<T: PciConfigTransport>(
         } else {
             early_serial_write_str("[ASL-NET] LIVE RX TIMEOUT (no ARP reply).\n");
         }
+        post_rx_dma_pool(ioport, kernel_virt_base, kernel_phys_base);
     }
+}
+
+static VIRTIO_KVIRT_BASE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static VIRTIO_KPHYS_BASE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+unsafe fn post_rx_dma_pool(ioport: u16, kernel_virt_base: u64, kernel_phys_base: u64) {
+    VIRTIO_KVIRT_BASE.store(kernel_virt_base, core::sync::atomic::Ordering::Release);
+    VIRTIO_KPHYS_BASE.store(kernel_phys_base, core::sync::atomic::Ordering::Release);
+    let rx_ring = core::ptr::addr_of_mut!(RX_RING);
+    let pool_mut = core::ptr::addr_of_mut!(RX_DMA_POOL);
+    let pool_len = (*pool_mut).len();
+    let cur_used = core::ptr::read_volatile(core::ptr::addr_of!((*rx_ring).used_idx));
+    core::ptr::write_volatile(core::ptr::addr_of_mut!(RX_LAST_USED_IDX), cur_used);
+    let mut avail = core::ptr::read_volatile(core::ptr::addr_of!((*rx_ring).avail_idx));
+    for i in 0..pool_len {
+        let va = (*pool_mut)[i].data.as_ptr() as u64;
+        let pa = virt_to_phys(va, kernel_virt_base, kernel_phys_base);
+        (*rx_ring).desc[i] = VringDesc { addr: pa, len: 2048, flags: VRING_DESC_F_WRITE, next: 0 };
+        let slot = (avail as usize) % 256;
+        (*rx_ring).avail_ring[slot] = i as u16;
+        avail = avail.wrapping_add(1);
+    }
+    fence(Ordering::Release);
+    core::ptr::write_volatile(core::ptr::addr_of_mut!((*rx_ring).avail_idx), avail);
+    fence(Ordering::SeqCst);
+    outw(ioport + 0x10, 0);
+    let tx_ring = core::ptr::addr_of!(TX_RING);
+    let tx_used = core::ptr::read_volatile(core::ptr::addr_of!((*tx_ring).used_idx));
+    core::ptr::write_volatile(core::ptr::addr_of_mut!(TX_LAST_USED_IDX), tx_used);
+    early_serial_write_str("[ASL-NET-RT] RX_POOL_ARMED\n");
 }
 
 
@@ -821,15 +852,19 @@ pub fn virtio_net_tx_submit(frame: &[u8]) -> Result<u16, &'static str> {
         buf[10..10 + frame.len()].copy_from_slice(frame);
 
         let tx_ring = core::ptr::addr_of_mut!(TX_RING);
-        (*tx_ring).desc[slot].addr = buf.as_ptr() as u64;
+        let va = buf.as_ptr() as u64;
+        let kv = VIRTIO_KVIRT_BASE.load(core::sync::atomic::Ordering::Acquire);
+        let kp = VIRTIO_KPHYS_BASE.load(core::sync::atomic::Ordering::Acquire);
+        (*tx_ring).desc[slot].addr = if kv != 0 { virt_to_phys(va, kv, kp) } else { va };
         (*tx_ring).desc[slot].len = (10 + frame.len()) as u32;
         (*tx_ring).desc[slot].flags = 0;
         (*tx_ring).desc[slot].next = 0;
 
         let avail_slot = ((*tx_ring).avail_idx as usize) % 256;
-        (*tx_ring).avail_ring[avail_slot] = slot as u16;
+        core::ptr::write_volatile(core::ptr::addr_of_mut!((*tx_ring).avail_ring[avail_slot]), slot as u16);
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-        (*tx_ring).avail_idx = (*tx_ring).avail_idx.wrapping_add(1);
+        let next_avail = core::ptr::read_volatile(core::ptr::addr_of!((*tx_ring).avail_idx)).wrapping_add(1);
+        core::ptr::write_volatile(core::ptr::addr_of_mut!((*tx_ring).avail_idx), next_avail);
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
 
         (*in_use)[slot] = true;
@@ -929,7 +964,10 @@ pub fn virtio_net_rx_poll(out: &mut [u8]) -> Option<usize> {
                 }
                 // Recycle descriptor back to device
                 let pool_mut = core::ptr::addr_of_mut!(RX_DMA_POOL);
-                (*rx_ring).desc[desc_id].addr = (*pool_mut)[desc_id].data.as_ptr() as u64;
+                let va = (*pool_mut)[desc_id].data.as_ptr() as u64;
+                let kv = VIRTIO_KVIRT_BASE.load(core::sync::atomic::Ordering::Acquire);
+                let kp = VIRTIO_KPHYS_BASE.load(core::sync::atomic::Ordering::Acquire);
+                (*rx_ring).desc[desc_id].addr = if kv != 0 { virt_to_phys(va, kv, kp) } else { va };
                 (*rx_ring).desc[desc_id].len = 2048;
                 (*rx_ring).desc[desc_id].flags = VRING_DESC_F_WRITE;
                 (*rx_ring).desc[desc_id].next = 0;
@@ -958,4 +996,24 @@ pub fn virtio_net_rx_poll(out: &mut [u8]) -> Option<usize> {
 
     VIRTIO_NET_RX_LOCK.store(false, core::sync::atomic::Ordering::Release);
     result
+}
+
+/// Read-only diagnostic helper: returns `(RX_RING.used_idx, RX_LAST_USED_IDX)`.
+pub fn virtio_net_rx_indices() -> (u16, u16) {
+    unsafe {
+        let rx_ring = core::ptr::addr_of!(RX_RING);
+        let used = core::ptr::read_volatile(core::ptr::addr_of!((*rx_ring).used_idx));
+        let last = core::ptr::read_volatile(core::ptr::addr_of!(RX_LAST_USED_IDX));
+        (used, last)
+    }
+}
+
+/// Read-only diagnostic helper: returns `(TX_RING.avail_idx, TX_RING.used_idx)`.
+pub fn virtio_net_tx_indices() -> (u16, u16) {
+    unsafe {
+        let tx_ring = core::ptr::addr_of!(TX_RING);
+        let avail = core::ptr::read_volatile(core::ptr::addr_of!((*tx_ring).avail_idx));
+        let used = core::ptr::read_volatile(core::ptr::addr_of!((*tx_ring).used_idx));
+        (avail, used)
+    }
 }
